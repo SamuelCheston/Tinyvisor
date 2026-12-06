@@ -5,6 +5,7 @@ import {
   AppBar,
   Box,
   Button,
+  Checkbox,
   Chip,
   CircularProgress,
   Container,
@@ -27,6 +28,7 @@ import {
   Switch,
   TextField,
   Toolbar,
+  Tooltip,
   Typography,
 } from '@mui/material'
 import { Terminal } from '@xterm/xterm'
@@ -222,6 +224,7 @@ function App() {
   const [actioning, setActioning] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('后端连接中...')
+  const [bulkIds, setBulkIds] = useState<Set<string>>(new Set())
 
   const [pairingOpen, setPairingOpen] = useState(!Cookies.get('minivisor_key'))
   const [pin, setPin] = useState('')
@@ -494,6 +497,55 @@ function App() {
     setError('')
   }
 
+  function toggleBulk(id: string) {
+    setBulkIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleBulkAll() {
+    if (bulkIds.size === scripts.length) {
+      setBulkIds(new Set())
+    } else {
+      setBulkIds(new Set(scripts.map((s) => s.id)))
+    }
+  }
+
+  async function runBulk(action: 'start' | 'stop' | 'kill' | 'delete') {
+    const ids = Array.from(bulkIds)
+    if (ids.length === 0) return
+    if (action === 'delete') {
+      const names = ids
+        .map((id) => scripts.find((s) => s.id === id)?.name ?? id)
+        .join('、')
+      if (!window.confirm(`确认批量删除 ${ids.length} 个脚本：${names} 吗？`)) return
+    }
+
+    setActioning(true)
+    setError('')
+    const failed: string[] = []
+    for (const id of ids) {
+      try {
+        if (action === 'delete') {
+          await fetchJson(`/api/scripts/${id}`, { method: 'DELETE' })
+        } else {
+          await fetchJson(`/api/scripts/${id}/${action}`, { method: 'POST' })
+        }
+      } catch (err) {
+        failed.push(`${id}: ${(err as Error).message}`)
+      }
+    }
+    setBulkIds(new Set())
+    await loadScripts()
+    setActioning(false)
+    if (failed.length > 0) {
+      setError(`其中 ${failed.length} 个失败：\n${failed.join('\n')}`)
+    }
+  }
+
   return (
     <Box sx={{ minHeight: '100vh', backgroundColor: '#f5f7fb' }}>
       <AppBar position="static">
@@ -538,6 +590,72 @@ function App() {
                 </Button>
               </Stack>
 
+              {scripts.length > 0 && (
+                <Stack spacing={1}>
+                  <Stack direction="row" sx={{ alignItems: 'center' }}>
+                    <Checkbox
+                      size="small"
+                      checked={scripts.length > 0 && bulkIds.size === scripts.length}
+                      indeterminate={bulkIds.size > 0 && bulkIds.size < scripts.length}
+                      onChange={toggleBulkAll}
+                    />
+                    <Typography variant="caption" color="text.secondary">
+                      {bulkIds.size === 0
+                        ? '全选'
+                        : `已选 ${bulkIds.size} / ${scripts.length}`}
+                    </Typography>
+                  </Stack>
+
+                  {bulkIds.size > 0 && (
+                    <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
+                      <Tooltip title="批量启动">
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={actioning}
+                          onClick={() => runBulk('start')}
+                        >
+                          启动
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title="批量优雅停止">
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          color="warning"
+                          disabled={actioning}
+                          onClick={() => runBulk('stop')}
+                        >
+                          停止
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title="批量 Kill">
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          color="error"
+                          disabled={actioning}
+                          onClick={() => runBulk('kill')}
+                        >
+                          Kill
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title="批量停止并删除">
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          color="inherit"
+                          disabled={actioning}
+                          onClick={() => runBulk('delete')}
+                        >
+                          删除
+                        </Button>
+                      </Tooltip>
+                    </Stack>
+                  )}
+                </Stack>
+              )}
+
               {loading ? (
                 <Box sx={{ py: 6, textAlign: 'center' }}>
                   <CircularProgress size={28} />
@@ -555,7 +673,17 @@ function App() {
                           selected={script.id === selectedId}
                           onClick={() => setSelectedId(script.id)}
                           alignItems="flex-start"
+                          sx={{ pr: 1 }}
                         >
+                          <Checkbox
+                            size="small"
+                            checked={bulkIds.has(script.id)}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                            }}
+                            onChange={() => toggleBulk(script.id)}
+                            sx={{ ml: -1, mr: 0.5 }}
+                          />
                           <ListItemText
                             primary={script.name}
                             secondary={
