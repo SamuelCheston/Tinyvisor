@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -124,4 +125,132 @@ func TestStopAfterSessionGoneIsIdempotent(t *testing.T) {
 	if _, err := app.killScript(id); err != nil {
 		t.Fatalf("kill on a crashed script must not error: %v", err)
 	}
+}
+
+func receiveTerminalOutput(t *testing.T, sub <-chan []byte, contains string) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	var output strings.Builder
+	for {
+		select {
+		case data, ok := <-sub:
+			if !ok {
+				t.Fatalf("terminal subscription closed before receiving %q; output so far: %q", contains, output.String())
+			}
+			output.Write(data)
+			if strings.Contains(output.String(), contains) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %q; output so far: %q", contains, output.String())
+		}
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func TestTerminalSubscriptionSurvivesStart(t *testing.T) {
+	app := newTestApp(t)
+	view, err := app.createScript(ScriptPayload{
+		Name:          "attach-before-start",
+		WorkDir:       t.TempDir(),
+		Content:       "echo STARTED_AFTER_ATTACH; exec sleep 30",
+		RestartPolicy: RestartNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sub := make(chan []byte, 128)
+	if err := app.screenMgr.Attach(view.ID, sub); err != nil {
+		t.Fatalf("Attach while stopped: %v", err)
+	}
+	defer app.screenMgr.Detach(view.ID, sub)
+
+	if _, err := app.startScript(view.ID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = app.killScript(view.ID) }()
+
+	receiveTerminalOutput(t, sub, "STARTED_AFTER_ATTACH")
+}
+
+func TestTerminalSubscriptionSurvivesRestart(t *testing.T) {
+	app := newTestApp(t)
+	workDir := t.TempDir()
+	view, err := app.createScript(ScriptPayload{
+		Name:    "attach-across-restart",
+		WorkDir: workDir,
+		Content: `if [ -f second-run ]; then
+	echo SECOND_RUN
+	exec sleep 30
+fi
+echo FIRST_RUN
+touch first-ready
+while [ ! -f release-first ]; do
+	sleep 0.05
+done`,
+		RestartPolicy: RestartNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := app.startScript(view.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(workDir, "first-ready"))
+
+	sub := make(chan []byte, 128)
+	if err := app.screenMgr.Attach(view.ID, sub); err != nil {
+		t.Fatalf("Attach while running: %v", err)
+	}
+	defer app.screenMgr.Detach(view.ID, sub)
+
+	if err := os.WriteFile(filepath.Join(workDir, "release-first"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		app.mu.RLock()
+		status := app.scripts[view.ID].Status
+		app.mu.RUnlock()
+		if status == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first process did not transition to stopped")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if err := os.WriteFile(filepath.Join(workDir, "second-run"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 排空第一个进程退出前的输出，确保下面等待的是第二个进程写入的数据。
+	for {
+		select {
+		case <-sub:
+			continue
+		default:
+		}
+		break
+	}
+	if _, err := app.startScript(view.ID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = app.killScript(view.ID) }()
+
+	receiveTerminalOutput(t, sub, "SECOND_RUN")
 }

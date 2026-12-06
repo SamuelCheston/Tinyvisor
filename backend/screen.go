@@ -25,14 +25,14 @@ type ScreenManager struct {
 	LogDir   string
 	mu       sync.Mutex
 	sessions map[string]*scriptSession
+	subs     map[string]map[chan []byte]struct{}
+	sizes    map[string]pty.Winsize
 }
 
 type scriptSession struct {
 	cmd    *exec.Cmd
 	pty    *os.File
 	logger *lumberjack.Logger
-	subs   map[chan []byte]struct{}
-	mu     sync.Mutex
 }
 
 func NewScreenManager(logDir string) (*ScreenManager, error) {
@@ -43,6 +43,8 @@ func NewScreenManager(logDir string) (*ScreenManager, error) {
 	return &ScreenManager{
 		LogDir:   logDir,
 		sessions: make(map[string]*scriptSession),
+		subs:     make(map[string]map[chan []byte]struct{}),
+		sizes:    make(map[string]pty.Winsize),
 	}, nil
 }
 
@@ -79,10 +81,12 @@ func (sm *ScreenManager) Start(id, workDir, command string) error {
 		cmd:    cmd,
 		pty:    f,
 		logger: logger,
-		subs:   make(map[chan []byte]struct{}),
 	}
 
 	sm.mu.Lock()
+	if size, ok := sm.sizes[id]; ok {
+		_ = pty.Setsize(f, &size)
+	}
 	sm.sessions[id] = session
 	sm.mu.Unlock()
 
@@ -105,15 +109,15 @@ func (sm *ScreenManager) consumeSession(id string, session *scriptSession) {
 			// 写入日志（带轮转）
 			_, _ = session.logger.Write(data)
 
-			// 分发给订阅者
-			session.mu.Lock()
-			for sub := range session.subs {
+			// 订阅者属于脚本而不是单次进程，进程退出/重启不会中断终端。
+			sm.mu.Lock()
+			for sub := range sm.subs[id] {
 				select {
 				case sub <- data:
 				default:
 				}
 			}
-			session.mu.Unlock()
+			sm.mu.Unlock()
 		}
 		if err != nil {
 			break
@@ -168,16 +172,16 @@ func (sm *ScreenManager) SendInput(id string, data []byte) error {
 }
 
 func (sm *ScreenManager) Resize(id string, cols, rows int) error {
+	size := pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)}
+
 	sm.mu.Lock()
+	sm.sizes[id] = size
 	session, ok := sm.sessions[id]
 	sm.mu.Unlock()
 	if !ok {
-		return ErrSessionNotFound
+		return nil
 	}
-	return pty.Setsize(session.pty, &pty.Winsize{
-		Rows: uint16(rows),
-		Cols: uint16(cols),
-	})
+	return pty.Setsize(session.pty, &size)
 }
 
 func (sm *ScreenManager) IsRunning(id string) (bool, error) {
@@ -218,33 +222,26 @@ func (sm *ScreenManager) ListRunning() ([]string, error) {
 	return ids, nil
 }
 
-// Attach 返回一个用于接收输出的 channel，并处理输入转发
+// Attach 注册脚本级输出订阅。脚本未运行时也允许附加，这样页面在启动前
+// 打开终端后，仍能收到该脚本本次及后续进程的输出。
 func (sm *ScreenManager) Attach(id string, sub chan []byte) error {
 	sm.mu.Lock()
-	session, ok := sm.sessions[id]
-	sm.mu.Unlock()
-	if !ok {
-		return ErrSessionNotFound
+	defer sm.mu.Unlock()
+	if sm.subs[id] == nil {
+		sm.subs[id] = make(map[chan []byte]struct{})
 	}
-
-	session.mu.Lock()
-	session.subs[sub] = struct{}{}
-	session.mu.Unlock()
-
+	sm.subs[id][sub] = struct{}{}
 	return nil
 }
 
 func (sm *ScreenManager) Detach(id string, sub chan []byte) {
 	sm.mu.Lock()
-	session, ok := sm.sessions[id]
-	sm.mu.Unlock()
-	if !ok {
-		return
+	defer sm.mu.Unlock()
+	delete(sm.subs[id], sub)
+	if len(sm.subs[id]) == 0 {
+		delete(sm.subs, id)
+		delete(sm.sizes, id)
 	}
-
-	session.mu.Lock()
-	delete(session.subs, sub)
-	session.mu.Unlock()
 }
 
 func (sm *ScreenManager) GetLogs(id string) ([]string, error) {
