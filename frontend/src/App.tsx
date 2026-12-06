@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import Cookies from 'js-cookie'
 import {
   Alert,
@@ -77,6 +77,8 @@ type ServiceStatus = {
   unitPath: string
   canInstall: boolean
 }
+
+const FilesDialog = lazy(() => import('./FilesDialog'))
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? ''
 
@@ -216,6 +218,7 @@ function App() {
   const [config, setConfig] = useState<Config | null>(null)
   const [serviceStatus, setServiceStatus] = useState<ServiceStatus | null>(null)
   const [serviceDialogOpen, setServiceDialogOpen] = useState(false)
+  const [filesOpen, setFilesOpen] = useState(false)
   const [scripts, setScripts] = useState<Script[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [form, setForm] = useState<ScriptForm>(emptyForm)
@@ -553,6 +556,7 @@ function App() {
           <Typography variant="h6" sx={{ flexGrow: 1 }}>
             {config?.name ?? 'Tinyvisor'}
           </Typography>
+          <Button color="inherit" onClick={() => setFilesOpen(true)}>文件</Button>
           <Button
             color="inherit"
             onClick={() => {
@@ -886,6 +890,12 @@ function App() {
           </Stack>
         </Stack>
       </Container>
+
+      {filesOpen && (
+        <Suspense fallback={<CircularProgress aria-label="正在加载文件浏览器" />}>
+          <FilesDialog fetchJson={fetchJson} onClose={() => setFilesOpen(false)} />
+        </Suspense>
+      )}
 
       <Dialog
         open={serviceDialogOpen}

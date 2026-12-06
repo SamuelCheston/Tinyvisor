@@ -122,6 +122,7 @@ type App struct {
 	upgrader websocket.Upgrader
 
 	configMu sync.Mutex
+	fileMu   sync.Mutex
 }
 
 func generateRandomString(length int) string {
@@ -1145,6 +1146,7 @@ func main() {
 	})
 
 	api := r.Group("/api")
+	app.registerFileRoutes(api)
 	{
 		api.GET("/config", func(c *gin.Context) {
 			hasPin, pinStatus := app.PairingStatus()
