@@ -37,12 +37,14 @@ echo "Detected OS: $OS_ID"
 case "$OS_ID" in
     alpine)
         INIT_TYPE="openrc"
+        run_ssh "apk add tmux"
         STOP_CMD="rc-service tinyvisor stop"
         START_CMD="rc-service tinyvisor start"
         STATUS_CMD="rc-service tinyvisor status"
         ;;
     ubuntu|debian)
         INIT_TYPE="systemd"
+        run_ssh "apt-get install -y tmux"
         STOP_CMD="systemctl stop tinyvisor"
         START_CMD="systemctl start tinyvisor"
         STATUS_CMD="systemctl status tinyvisor"
@@ -59,6 +61,8 @@ run_ssh "$STOP_CMD" || echo "Warning: Failed to stop service (it might not be ru
 echo "--- Step 4: Uploading New Binary ---"
 run_scp build/tinyvisor "$USER@$IP:/opt/tinyvisor/tinyvisor"
 run_ssh "chmod +x /opt/tinyvisor/tinyvisor"
+# 重装服务定义，确保 KillMode=process 生效（停 Tinyvisor 不连带杀 tmux 会话）
+run_ssh "cd /opt/tinyvisor && ./tinyvisor -service-install $INIT_TYPE"
 
 echo "--- Step 5: Starting Service ($INIT_TYPE) ---"
 run_ssh "$START_CMD"

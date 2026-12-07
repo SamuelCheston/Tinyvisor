@@ -68,14 +68,14 @@ case "$OS_ID" in
     alpine)
         echo "--- Step 3: Preparing Remote Environment (Alpine) ---"
         run_priv "apk update
-apk add bash ca-certificates shadow
+apk add bash ca-certificates shadow tmux
 mkdir -p $INSTALL_DIR"
         INIT_TYPE="openrc"
         ;;
     ubuntu|debian)
         echo "--- Step 3: Preparing Remote Environment (Ubuntu/Debian) ---"
         run_priv "apt-get update
-apt-get install -y bash ca-certificates
+apt-get install -y bash ca-certificates tmux
 mkdir -p $INSTALL_DIR"
         INIT_TYPE="systemd"
         ;;

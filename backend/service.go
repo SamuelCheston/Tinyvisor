@@ -20,6 +20,8 @@ WorkingDirectory={{.WorkDir}}
 ExecStart={{.ExecPath}}
 Restart=always
 RestartSec=5
+# 只杀 Tinyvisor 主进程；tmux server 及其托管的项目进程留在各自 cgroup 外继续运行
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target
