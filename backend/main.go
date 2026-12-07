@@ -583,7 +583,7 @@ func (a *App) startScript(id string) (ScriptView, error) {
 		return ScriptView{}, err
 	}
 
-	// 直接使用 PTY 启动
+	// 交给 tmux 会话托管（进程不挂在 Tinyvisor 下，重启后可接管）
 	err := a.screenMgr.Start(id, item.Config.WorkDir, "bash "+scriptPath)
 	if err != nil {
 		a.mu.Unlock()

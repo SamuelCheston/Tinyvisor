@@ -3,7 +3,6 @@ module tinyvisor/backend
 go 1.26.4
 
 require (
-	github.com/creack/pty v1.1.24
 	github.com/gdamore/tcell/v2 v2.13.10
 	github.com/gin-gonic/gin v1.12.0
 	github.com/gorilla/websocket v1.5.3
