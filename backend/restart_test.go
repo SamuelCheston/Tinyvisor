@@ -93,15 +93,24 @@ func TestRestartAfterCrashStatusStopped(t *testing.T) {
 	app := newTestApp(t)
 	id := startCrashing(t, app, "crash2")
 
+	// 状态必须在锁内读：getScript 返回活指针，锁外读字段与 watchProcess 的写竞争
+	readStatus := func() string {
+		app.mu.RLock()
+		defer app.mu.RUnlock()
+		if item, ok := app.scripts[id]; ok {
+			return item.Status
+		}
+		return ""
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if item, ok := app.getScript(id); ok && item.Status == "stopped" {
+		if readStatus() == "stopped" {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if item, _ := app.getScript(id); item.Status != "stopped" {
-		t.Fatalf("status did not flip to stopped in time: %s", item.Status)
+	if s := readStatus(); s != "stopped" {
+		t.Fatalf("status did not flip to stopped in time: %s", s)
 	}
 
 	view, err := app.restartScript(id)
@@ -157,6 +166,73 @@ func waitForFile(t *testing.T, path string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", path)
+}
+
+// TestSessionSurvivesManagerRestart 锁定 tmux 后端的核心能力：会话进程不挂在
+// ScreenManager 下，新的管理器（模拟 Tinyvisor 重启）必须能接管存活会话，
+// PID 不变、可继续注入输入并收到输出，Kill 后新旧管理器都收敛为停止。
+func TestSessionSurvivesManagerRestart(t *testing.T) {
+	app := newTestApp(t)
+	workDir := t.TempDir()
+	view, err := app.createScript(ScriptPayload{
+		Name:          "adopt-across-restart",
+		WorkDir:       workDir,
+		Content:       "touch ready\nread line\necho \"GOT:$line\"\nexec sleep 30",
+		RestartPolicy: RestartNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.startScript(view.ID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = app.killScript(view.ID) }()
+	waitForFile(t, filepath.Join(workDir, "ready"))
+
+	oldPID, err := app.screenMgr.GetPID(view.ID)
+	if err != nil {
+		t.Fatalf("get old pid: %v", err)
+	}
+
+	sm2, err := NewScreenManager(app.screenMgr.LogDir)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	running, err := sm2.IsRunning(view.ID)
+	if err != nil || !running {
+		t.Fatalf("adopted session not running: %v %v", running, err)
+	}
+	newPID, err := sm2.GetPID(view.ID)
+	if err != nil || newPID != oldPID {
+		t.Fatalf("pid changed across adoption: old=%d new=%d err=%v", oldPID, newPID, err)
+	}
+	if err := sm2.Start(view.ID, workDir, "bash "+app.scriptPath(view.ID)); err == nil {
+		t.Fatal("duplicate start on adopted session must fail")
+	}
+
+	sub := make(chan []byte, 128)
+	if err := sm2.Attach(view.ID, sub); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer sm2.Detach(view.ID, sub)
+	if err := sm2.SendInput(view.ID, []byte("hello\n")); err != nil {
+		t.Fatalf("send input via adopted session: %v", err)
+	}
+	receiveTerminalOutput(t, sub, "GOT:hello")
+
+	if err := sm2.Kill(view.ID); err != nil {
+		t.Fatalf("kill via adopted session: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		a, _ := sm2.IsRunning(view.ID)
+		b, _ := app.screenMgr.IsRunning(view.ID)
+		if !a && !b {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("managers did not converge to stopped after kill")
 }
 
 func TestTerminalSubscriptionSurvivesStart(t *testing.T) {

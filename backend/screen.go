@@ -5,159 +5,398 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
-	"github.com/creack/pty"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-// ErrSessionNotFound 表示脚本会话不存在。进程崩溃/自行退出后
-// consumeSession 会立即清理会话，而 App 层状态要等观察循环下一拍才翻
-// 转——这个窗口内"状态说运行中、会话已不在"。停止/杀进程对该情形应当
-// 幂等（目标状态就是"不在运行"），调用方据此区分真正的错误。
+// ErrSessionNotFound 表示目标脚本会话不存在。Stop/Kill 用它区分“已停止”（幂等成功）
+// 与真实失败；monitorSession 清理后调用方据此把状态收敛为 stopped。
 var ErrSessionNotFound = errors.New("session not found")
 
+const (
+	tmuxSessionName = "main"
+	tmuxPaneTarget  = "main:0.0"
+	defaultCols     = 80
+	defaultRows     = 24
+)
+
+// ScreenManager 用 tmux 托管每个脚本会话：每个项目一个独立 tmux server（独立 socket），
+// 进程挂在 tmux server 下而不是 Tinyvisor 下，Tinyvisor 重启后可重新接管存活的会话。
+// 输出经 pipe-pane -> FIFO 回到 Go 侧写日志并广播（保持原始程序输出，不含 tmux 渲染），
+// 输入经 send-keys -H 按字节注入，尺寸经 resize-window 设置。
 type ScreenManager struct {
-	LogDir   string
-	mu       sync.Mutex
-	sessions map[string]*scriptSession
-	subs     map[string]map[chan []byte]struct{}
-	sizes    map[string]pty.Winsize
+	LogDir    string
+	tmuxPath  string
+	socketDir string
+	mu        sync.Mutex
+	sessions  map[string]*scriptSession
+	subs      map[string]map[chan []byte]struct{}
+	sizes     map[string]winsize
+}
+
+type winsize struct {
+	cols int
+	rows int
 }
 
 type scriptSession struct {
-	cmd    *exec.Cmd
-	pty    *os.File
-	logger *lumberjack.Logger
+	panePID  int
+	fifo     *os.File
+	logger   *lumberjack.Logger
+	sockPath string
+	fifoPath string
+	once     sync.Once
+}
+
+type paneInfo struct {
+	dead   bool
+	status int
+	pid    int
 }
 
 func NewScreenManager(logDir string) (*ScreenManager, error) {
+	tmuxPath, err := exec.LookPath("tmux")
+	if err != nil {
+		return nil, fmt.Errorf("tmux is required but not found in PATH: %w", err)
+	}
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		return nil, err
 	}
+	socketDir := filepath.Join(filepath.Dir(logDir), "tmux")
+	if err := os.MkdirAll(socketDir, 0700); err != nil {
+		return nil, err
+	}
+	sm := &ScreenManager{
+		LogDir:    logDir,
+		tmuxPath:  tmuxPath,
+		socketDir: socketDir,
+		sessions:  make(map[string]*scriptSession),
+		subs:      make(map[string]map[chan []byte]struct{}),
+		sizes:     make(map[string]winsize),
+	}
+	sm.adoptExisting()
+	return sm, nil
+}
 
-	return &ScreenManager{
-		LogDir:   logDir,
-		sessions: make(map[string]*scriptSession),
-		subs:     make(map[string]map[chan []byte]struct{}),
-		sizes:    make(map[string]pty.Winsize),
-	}, nil
+func (sm *ScreenManager) sockPath(id string) string {
+	return filepath.Join(sm.socketDir, id+".sock")
+}
+
+func (sm *ScreenManager) fifoPath(id string) string {
+	return filepath.Join(sm.socketDir, id+".pipe")
+}
+
+func (sm *ScreenManager) tmuxCmd(sock string, args ...string) *exec.Cmd {
+	return exec.Command(sm.tmuxPath, append([]string{"-S", sock}, args...)...)
+}
+
+func (sm *ScreenManager) killSession(sock string) {
+	_ = sm.tmuxCmd(sock, "kill-session", "-t", tmuxSessionName).Run()
+}
+
+func (sm *ScreenManager) removeSessionFiles(id string) {
+	_ = os.Remove(sm.sockPath(id))
+	_ = os.Remove(sm.fifoPath(id))
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// queryPane 一次查询 pane 的存活、退出码与进程 PID。用 "|" 分隔避免空字段被吞。
+func (sm *ScreenManager) queryPane(sock string) (paneInfo, error) {
+	out, err := sm.tmuxCmd(sock, "display-message", "-p", "-t", tmuxPaneTarget,
+		"#{pane_dead}|#{pane_dead_status}|#{pane_pid}").Output()
+	if err != nil {
+		return paneInfo{}, err
+	}
+	fields := strings.Split(strings.TrimSpace(string(out)), "|")
+	if len(fields) != 3 {
+		return paneInfo{}, fmt.Errorf("unexpected pane info: %q", string(out))
+	}
+	status, _ := strconv.Atoi(fields[1])
+	// pane 死亡后 pane_pid 为空；此时只有 dead/status 有意义
+	pid := 0
+	if fields[2] != "" {
+		pid, err = strconv.Atoi(fields[2])
+		if err != nil {
+			return paneInfo{}, fmt.Errorf("unexpected pane pid: %q", fields[2])
+		}
+	}
+	return paneInfo{dead: fields[0] == "1", status: status, pid: pid}, nil
+}
+
+// openPipe 把 pane 的原始输出导入 FIFO，由 Go 侧消费（写日志 + 广播订阅者）。
+func (sm *ScreenManager) openPipe(sock, fifoPath string) error {
+	out, err := sm.tmuxCmd(sock, "pipe-pane", "-t", tmuxPaneTarget, "-o",
+		"cat > "+shellQuote(fifoPath)).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("pipe-pane failed: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// adoptExisting 接管上一个 Tinyvisor 进程留下的存活会话；死会话与残留文件就地清理。
+func (sm *ScreenManager) adoptExisting() {
+	socks, _ := filepath.Glob(filepath.Join(sm.socketDir, "*.sock"))
+	for _, sock := range socks {
+		id := strings.TrimSuffix(filepath.Base(sock), ".sock")
+		if err := sm.adoptSession(id, sock); err != nil {
+			log.Printf("adopt tmux session %s failed: %v", id, err)
+			sm.killSession(sock)
+			sm.removeSessionFiles(id)
+		}
+	}
+}
+
+func (sm *ScreenManager) adoptSession(id, sock string) error {
+	if err := sm.tmuxCmd(sock, "has-session", "-t", tmuxSessionName).Run(); err != nil {
+		sm.removeSessionFiles(id)
+		return nil
+	}
+	info, err := sm.queryPane(sock)
+	if err != nil {
+		sm.removeSessionFiles(id)
+		return nil
+	}
+	if info.dead {
+		sm.killSession(sock)
+		sm.removeSessionFiles(id)
+		return nil
+	}
+
+	fifoPath := sm.fifoPath(id)
+	_ = os.Remove(fifoPath)
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		return err
+	}
+	// 先关掉旧管道（旧 cat 可能还挂着），再开新管道
+	_ = sm.tmuxCmd(sock, "pipe-pane", "-t", tmuxPaneTarget).Run()
+	if err := sm.openPipe(sock, fifoPath); err != nil {
+		if latest, qerr := sm.queryPane(sock); qerr != nil || !latest.dead {
+			return err
+		}
+	}
+	f, err := os.OpenFile(fifoPath, os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	logger := &lumberjack.Logger{
+		Filename:   filepath.Join(sm.LogDir, id+".log"),
+		MaxSize:    10,
+		MaxBackups: 3,
+		MaxAge:     7,
+		Compress:   false,
+	}
+	session := &scriptSession{
+		panePID:  info.pid,
+		fifo:     f,
+		logger:   logger,
+		sockPath: sock,
+		fifoPath: fifoPath,
+	}
+	sm.mu.Lock()
+	sm.sessions[id] = session
+	sm.mu.Unlock()
+	go sm.consumeSession(id, session)
+	go sm.monitorSession(id, session)
+	return nil
 }
 
 func (sm *ScreenManager) Start(id, workDir, command string) error {
 	sm.mu.Lock()
-	if _, ok := sm.sessions[id]; ok {
-		sm.mu.Unlock()
+	_, exists := sm.sessions[id]
+	sm.mu.Unlock()
+	if exists {
 		return fmt.Errorf("session %s already exists", id)
 	}
-	sm.mu.Unlock()
 
-	logFile := filepath.Join(sm.LogDir, id+".log")
-	logger := &lumberjack.Logger{
-		Filename:   logFile,
-		MaxSize:    10, // 10 megabytes
-		MaxBackups: 3,
-		MaxAge:     7,    // days
-		Compress:   true, // disabled by default
+	sock := sm.sockPath(id)
+	// 防止重复启动：socket 上已有存活会话时拒绝；进程已死的残留会话清理后重建
+	if sm.tmuxCmd(sock, "has-session", "-t", tmuxSessionName).Run() == nil {
+		info, err := sm.queryPane(sock)
+		if err == nil && !info.dead {
+			return fmt.Errorf("session %s already exists", id)
+		}
+		sm.killSession(sock)
+		sm.removeSessionFiles(id)
 	}
 
-	cmd := exec.Command("bash", "-c", command)
-	cmd.Dir = workDir
-	cmd.Env = os.Environ()
+	logger := &lumberjack.Logger{
+		Filename:   filepath.Join(sm.LogDir, id+".log"),
+		MaxSize:    10,
+		MaxBackups: 3,
+		MaxAge:     7,
+		Compress:   false,
+	}
 
-	f, err := pty.Start(cmd)
-	if err != nil {
-		msg := fmt.Sprintf("\n[ERROR] Failed to start process: %v\n", err)
-		_, _ = logger.Write([]byte(msg))
-		logger.Close()
+	fifoPath := sm.fifoPath(id)
+	_ = os.Remove(fifoPath)
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		_, _ = logger.Write([]byte(fmt.Sprintf("[ERROR] Failed to create fifo: %v\n", err)))
+		_ = logger.Close()
 		return err
 	}
 
-	session := &scriptSession{
-		cmd:    cmd,
-		pty:    f,
-		logger: logger,
+	cols, rows := defaultCols, defaultRows
+	sm.mu.Lock()
+	if sz, ok := sm.sizes[id]; ok {
+		cols, rows = sz.cols, sz.rows
+	}
+	sm.mu.Unlock()
+
+	fail := func(err error) error {
+		_, _ = logger.Write([]byte(fmt.Sprintf("[ERROR] Failed to start process: %v\n", err)))
+		sm.killSession(sock)
+		sm.removeSessionFiles(id)
+		_ = logger.Close()
+		return err
 	}
 
-	sm.mu.Lock()
-	if size, ok := sm.sizes[id]; ok {
-		_ = pty.Setsize(f, &size)
+	cmd := sm.tmuxCmd(sock, "new-session", "-d", "-s", tmuxSessionName,
+		"-c", workDir, "-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows), command)
+	cmd.Env = os.Environ()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fail(fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out))))
 	}
+
+	// status off：无状态栏；remain-on-exit：进程退出后保留 pane 以便读取退出码；
+	// window-size manual：尺寸完全由 resize-window 控制
+	opts := sm.tmuxCmd(sock, "set-option", "-t", tmuxSessionName, "status", "off", ";",
+		"set-window-option", "-t", tmuxSessionName, "remain-on-exit", "on", ";",
+		"set-window-option", "-t", tmuxSessionName, "window-size", "manual")
+	if out, err := opts.CombinedOutput(); err != nil {
+		return fail(fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out))))
+	}
+
+	info, err := sm.queryPane(sock)
+	if err != nil {
+		return fail(err)
+	}
+	if err := sm.openPipe(sock, fifoPath); err != nil {
+		// 立即退出的脚本可能在查询与开管道之间死亡：pane 已死则无输出可接，
+		// 跳过管道，由 monitorSession 读取退出码并清理
+		if latest, qerr := sm.queryPane(sock); qerr != nil || !latest.dead {
+			return fail(err)
+		}
+	}
+	// O_RDWR 打开 FIFO 不会阻塞，也不依赖 cat 的打开顺序
+	f, err := os.OpenFile(fifoPath, os.O_RDWR, 0600)
+	if err != nil {
+		return fail(err)
+	}
+
+	session := &scriptSession{
+		panePID:  info.pid,
+		fifo:     f,
+		logger:   logger,
+		sockPath: sock,
+		fifoPath: fifoPath,
+	}
+	sm.mu.Lock()
 	sm.sessions[id] = session
 	sm.mu.Unlock()
 
 	go sm.consumeSession(id, session)
-
+	go sm.monitorSession(id, session)
 	return nil
 }
 
+// consumeSession 消费 FIFO 中的原始程序输出：写日志并广播给订阅者。
+// 会话清理由 finalize 统一负责（once 保证只执行一次）。
 func (sm *ScreenManager) consumeSession(id string, session *scriptSession) {
-	defer session.pty.Close()
-	defer session.logger.Close()
-
-	buf := make([]byte, 4096)
+	buf := make([]byte, 32*1024)
 	for {
-		n, err := session.pty.Read(buf)
+		n, err := session.fifo.Read(buf)
 		if n > 0 {
-			data := make([]byte, n)
-			copy(data, buf[:n])
-
-			// 写入日志（带轮转）
-			_, _ = session.logger.Write(data)
-
-			// 订阅者属于脚本而不是单次进程，进程退出/重启不会中断终端。
+			chunk := buf[:n]
+			_, _ = session.logger.Write(chunk)
 			sm.mu.Lock()
-			for sub := range sm.subs[id] {
+			subs := sm.subs[id]
+			for ch := range subs {
 				select {
-				case sub <- data:
+				case ch <- append([]byte(nil), chunk...):
 				default:
 				}
 			}
 			sm.mu.Unlock()
 		}
 		if err != nil {
-			break
+			sm.finalize(id, session, "\n[SYSTEM] Terminal stream closed\n")
+			return
 		}
 	}
+}
 
-	// 进程结束，清理
-	if waitErr := session.cmd.Wait(); waitErr != nil {
-		msg := fmt.Sprintf("\n[SYSTEM] Process exited with error: %v\n", waitErr)
-		_, _ = session.logger.Write([]byte(msg))
-	} else {
-		msg := "\n[SYSTEM] Process exited normally\n"
-		_, _ = session.logger.Write([]byte(msg))
+// monitorSession 轮询 pane 状态，进程退出后读取退出码并清理会话。
+func (sm *ScreenManager) monitorSession(id string, session *scriptSession) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		info, err := sm.queryPane(session.sockPath)
+		if err != nil {
+			sm.finalize(id, session, "\n[SYSTEM] tmux session lost\n")
+			return
+		}
+		if info.dead {
+			msg := "\n[SYSTEM] Process exited normally\n"
+			if info.status != 0 {
+				msg = fmt.Sprintf("\n[SYSTEM] Process exited with error: exit status %d\n", info.status)
+			}
+			sm.finalize(id, session, msg)
+			return
+		}
 	}
+}
 
+func (sm *ScreenManager) finalize(id string, session *scriptSession, msg string) {
+	session.once.Do(func() {
+		_, _ = session.logger.Write([]byte(msg))
+		sm.killSession(session.sockPath)
+		_ = session.fifo.Close()
+		sm.removeSessionFiles(id)
+		_ = session.logger.Close()
+		sm.mu.Lock()
+		if sm.sessions[id] == session {
+			delete(sm.sessions, id)
+		}
+		sm.mu.Unlock()
+	})
+}
+
+func (sm *ScreenManager) signal(id string, sig syscall.Signal) error {
 	sm.mu.Lock()
-	if sm.sessions[id] == session {
-		delete(sm.sessions, id)
-	}
+	session, ok := sm.sessions[id]
 	sm.mu.Unlock()
+	if !ok {
+		return ErrSessionNotFound
+	}
+	// panePID<=0：pane 已死（kill(0,...) 会波及整个进程组，绝不允许）；
+	// ESRCH：进程已退出但 monitor 尚未清理。两者都视为幂等成功
+	if session.panePID <= 0 {
+		return nil
+	}
+	if err := syscall.Kill(session.panePID, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }
 
 func (sm *ScreenManager) Stop(id string) error {
-	sm.mu.Lock()
-	session, ok := sm.sessions[id]
-	sm.mu.Unlock()
-	if !ok {
-		return ErrSessionNotFound
-	}
-	return session.cmd.Process.Signal(syscall.SIGTERM)
+	return sm.signal(id, syscall.SIGTERM)
 }
 
 func (sm *ScreenManager) Kill(id string) error {
-	sm.mu.Lock()
-	session, ok := sm.sessions[id]
-	sm.mu.Unlock()
-	if !ok {
-		return ErrSessionNotFound
-	}
-	return session.cmd.Process.Kill()
+	return sm.signal(id, syscall.SIGKILL)
 }
 
 func (sm *ScreenManager) SendInput(id string, data []byte) error {
@@ -167,49 +406,49 @@ func (sm *ScreenManager) SendInput(id string, data []byte) error {
 	if !ok {
 		return ErrSessionNotFound
 	}
-	_, err := session.pty.Write(data)
-	return err
+	if len(data) == 0 {
+		return nil
+	}
+	args := []string{"send-keys", "-t", tmuxPaneTarget, "-H"}
+	for _, b := range data {
+		args = append(args, fmt.Sprintf("%02x", b))
+	}
+	if out, err := sm.tmuxCmd(session.sockPath, args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("send-keys failed: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func (sm *ScreenManager) Resize(id string, cols, rows int) error {
-	size := pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)}
-
 	sm.mu.Lock()
-	sm.sizes[id] = size
+	sm.sizes[id] = winsize{cols: cols, rows: rows}
 	session, ok := sm.sessions[id]
 	sm.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	return pty.Setsize(session.pty, &size)
+	if out, err := sm.tmuxCmd(session.sockPath, "resize-window", "-t", tmuxSessionName,
+		"-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows)).CombinedOutput(); err != nil {
+		return fmt.Errorf("resize-window failed: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func (sm *ScreenManager) IsRunning(id string) (bool, error) {
 	sm.mu.Lock()
-	session, ok := sm.sessions[id]
-	sm.mu.Unlock()
-	if !ok {
-		return false, nil
-	}
-	// 检查进程是否还在运行
-	if session.cmd.Process == nil {
-		return false, nil
-	}
-	err := session.cmd.Process.Signal(syscall.Signal(0))
-	return err == nil, nil
+	defer sm.mu.Unlock()
+	_, ok := sm.sessions[id]
+	return ok, nil
 }
 
 func (sm *ScreenManager) GetPID(id string) (int, error) {
 	sm.mu.Lock()
+	defer sm.mu.Unlock()
 	session, ok := sm.sessions[id]
-	sm.mu.Unlock()
 	if !ok {
-		return 0, ErrSessionNotFound
+		return 0, fmt.Errorf("session not found")
 	}
-	if session.cmd.Process == nil {
-		return 0, fmt.Errorf("process not started")
-	}
-	return session.cmd.Process.Pid, nil
+	return session.panePID, nil
 }
 
 func (sm *ScreenManager) ListRunning() ([]string, error) {
@@ -222,8 +461,6 @@ func (sm *ScreenManager) ListRunning() ([]string, error) {
 	return ids, nil
 }
 
-// Attach 注册脚本级输出订阅。脚本未运行时也允许附加，这样页面在启动前
-// 打开终端后，仍能收到该脚本本次及后续进程的输出。
 func (sm *ScreenManager) Attach(id string, sub chan []byte) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -237,10 +474,12 @@ func (sm *ScreenManager) Attach(id string, sub chan []byte) error {
 func (sm *ScreenManager) Detach(id string, sub chan []byte) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	delete(sm.subs[id], sub)
-	if len(sm.subs[id]) == 0 {
-		delete(sm.subs, id)
-		delete(sm.sizes, id)
+	if sm.subs[id] != nil {
+		delete(sm.subs[id], sub)
+		if len(sm.subs[id]) == 0 {
+			delete(sm.subs, id)
+			delete(sm.sizes, id)
+		}
 	}
 }
 
@@ -260,44 +499,27 @@ func (sm *ScreenManager) GetLogs(id string) ([]string, error) {
 	return lines, scanner.Err()
 }
 
+// GetRawLogs returns the last maxBytes of the log file as raw bytes (no line splitting).
 func (sm *ScreenManager) GetRawLogs(id string, maxBytes int64) ([]byte, error) {
-	logFile := filepath.Join(sm.LogDir, id+".log")
-	info, err := os.Stat(logFile)
+	logPath := filepath.Join(sm.LogDir, id+".log")
+	f, err := os.Open(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return []byte{}, nil
 		}
-		return nil, err
-	}
-
-	size := info.Size()
-	if size == 0 {
-		return nil, nil
-	}
-
-	readSize := size
-	if readSize > maxBytes {
-		readSize = maxBytes
-	}
-
-	f, err := os.Open(logFile)
-	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := fi.Size()
 	if size > maxBytes {
-		_, err = f.Seek(size-maxBytes, 0)
-		if err != nil {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
 			return nil, err
 		}
 	}
-
-	data := make([]byte, readSize)
-	_, err = io.ReadFull(f, data)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, err
-	}
-
-	return data, nil
+	return io.ReadAll(f)
 }
