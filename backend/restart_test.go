@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,6 +86,7 @@ func TestRestartByNameAfterCrashSessionGone(t *testing.T) {
 	if _, err := app.stopScript(id); err != nil {
 		t.Fatalf("stop after restart: %v", err)
 	}
+	stopAndCleanup(t, app, id)
 }
 
 // TestRestartAfterCrashStatusStopped 覆盖崩溃后状态已翻转为 stopped 的
@@ -120,6 +122,7 @@ func TestRestartAfterCrashStatusStopped(t *testing.T) {
 	if view.Status != "running" {
 		t.Fatalf("status after restart = %q, want running", view.Status)
 	}
+	stopAndCleanup(t, app, id)
 }
 
 // TestStopAfterSessionGoneIsIdempotent 会话已被清理时，停止/强制结束
@@ -168,6 +171,41 @@ func waitForFile(t *testing.T, path string) {
 	t.Fatalf("timed out waiting for %s", path)
 }
 
+// waitSessionGone 等待会话从管理器会话表移除。finalize 在 killSession 之后
+// 才删表项，因此表项消失即保证 tmux server 已被杀。
+func waitSessionGone(t *testing.T, sm *ScreenManager, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if running, _ := sm.IsRunning(id); !running {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("session %s not cleaned up in time", id)
+}
+
+// stopAndCleanup 杀掉脚本并等待会话清理完成。killScript 只发信号即返回，
+// 若不等待，t.TempDir 会先删掉 socket 目录，随后 finalize 的 killSession
+// 连不上 socket，tmux server 就泄漏成孤儿进程。
+func stopAndCleanup(t *testing.T, app *App, id string) {
+	t.Helper()
+	_, _ = app.killScript(id)
+	waitSessionGone(t, app.screenMgr, id)
+}
+
+// abandonSession 模拟管理器进程死亡：从会话表移除并关闭 FIFO（读者死亡），
+// 但不杀 tmux 会话。旧管理器的 consume/monitor 协程随后因所有权检查自行退出。
+func abandonSession(sm *ScreenManager, id string) {
+	sm.mu.Lock()
+	session := sm.sessions[id]
+	delete(sm.sessions, id)
+	sm.mu.Unlock()
+	if session != nil {
+		_ = session.fifo.Close()
+	}
+}
+
 // TestSessionSurvivesManagerRestart 锁定 tmux 后端的核心能力：会话进程不挂在
 // ScreenManager 下，新的管理器（模拟 Tinyvisor 重启）必须能接管存活会话，
 // PID 不变、可继续注入输入并收到输出，Kill 后新旧管理器都收敛为停止。
@@ -186,13 +224,16 @@ func TestSessionSurvivesManagerRestart(t *testing.T) {
 	if _, err := app.startScript(view.ID); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = app.killScript(view.ID) }()
+	defer stopAndCleanup(t, app, view.ID)
 	waitForFile(t, filepath.Join(workDir, "ready"))
 
 	oldPID, err := app.screenMgr.GetPID(view.ID)
 	if err != nil {
 		t.Fatalf("get old pid: %v", err)
 	}
+
+	// 模拟旧管理器进程死亡：否则新旧管理器同时读同一 FIFO 会互相抢输出
+	abandonSession(app.screenMgr, view.ID)
 
 	sm2, err := NewScreenManager(app.screenMgr.LogDir)
 	if err != nil {
@@ -256,7 +297,7 @@ func TestTerminalSubscriptionSurvivesStart(t *testing.T) {
 	if _, err := app.startScript(view.ID); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = app.killScript(view.ID) }()
+	defer stopAndCleanup(t, app, view.ID)
 
 	receiveTerminalOutput(t, sub, "STARTED_AFTER_ATTACH")
 }
@@ -326,7 +367,132 @@ done`,
 	if _, err := app.startScript(view.ID); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = app.killScript(view.ID) }()
+	defer stopAndCleanup(t, app, view.ID)
 
 	receiveTerminalOutput(t, sub, "SECOND_RUN")
+}
+
+// TestOutputContinuityAcrossManagerRestart 锁定接管窗口不丢输出：脚本持续打印
+// 递增序号，旧管理器死亡后留出一段无读者窗口，新管理器接管复用 FIFO，tmux
+// 缓冲的输出必须续传——序号连续（至多容忍读者死亡瞬间在途的一个 chunk）。
+func TestOutputContinuityAcrossManagerRestart(t *testing.T) {
+	app := newTestApp(t)
+	view, err := app.createScript(ScriptPayload{
+		Name:          "output-continuity",
+		WorkDir:       t.TempDir(),
+		Content:       "i=0; while :; do i=$((i+1)); echo \"TICK $i\"; sleep 0.02; done",
+		RestartPolicy: RestartNever,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.startScript(view.ID); err != nil {
+		t.Fatal(err)
+	}
+	var sm2 *ScreenManager
+	defer func() {
+		if sm2 != nil {
+			_ = sm2.Kill(view.ID)
+			waitSessionGone(t, sm2, view.ID)
+		}
+		_, _ = app.killScript(view.ID)
+		waitSessionGone(t, app.screenMgr, view.ID)
+	}()
+
+	// parseTicks 从累计输出中提取完整行的 TICK 序号（丢弃末尾不完整行）
+	parseTicks := func(buf []byte) []int {
+		var ticks []int
+		lines := strings.Split(string(buf), "\n")
+		for _, line := range lines[:len(lines)-1] {
+			var n int
+			if _, err := fmt.Sscanf(line, "TICK %d", &n); err == nil {
+				ticks = append(ticks, n)
+			}
+		}
+		return ticks
+	}
+
+	sub1 := make(chan []byte, 1024)
+	if err := app.screenMgr.Attach(view.ID, sub1); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	var buf1 []byte
+	lastSeen := 0
+	deadline := time.After(10 * time.Second)
+	for lastSeen < 10 {
+		select {
+		case data := <-sub1:
+			buf1 = append(buf1, data...)
+			if ticks := parseTicks(buf1); len(ticks) > 0 {
+				lastSeen = ticks[len(ticks)-1]
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for TICK 10; lastSeen=%d", lastSeen)
+		}
+	}
+	// 非阻塞排空已到达的输出后记录 lastSeen；脚本持续产出不可能静默，
+	// 排空与 abandon 之间的在途 chunk 由下方 lastSeen+15 容忍覆盖
+	for {
+		select {
+		case data := <-sub1:
+			buf1 = append(buf1, data...)
+		default:
+			goto drained
+		}
+	}
+drained:
+	if ticks := parseTicks(buf1); len(ticks) > 0 {
+		lastSeen = ticks[len(ticks)-1]
+	}
+	app.screenMgr.Detach(view.ID, sub1)
+
+	abandonSession(app.screenMgr, view.ID)
+	// 无读者窗口：约 50 个 tick 由 tmux 缓冲
+	time.Sleep(1 * time.Second)
+
+	sm2, err = NewScreenManager(app.screenMgr.LogDir)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	sub2 := make(chan []byte, 1024)
+	if err := sm2.Attach(view.ID, sub2); err != nil {
+		t.Fatalf("attach after adoption: %v", err)
+	}
+	defer sm2.Detach(view.ID, sub2)
+
+	var buf2 []byte
+	collectUntil := time.After(3 * time.Second)
+	for {
+		select {
+		case data := <-sub2:
+			buf2 = append(buf2, data...)
+		case <-collectUntil:
+			goto collected
+		}
+	}
+collected:
+	// 丢弃首尾可能不完整的行，只校验中间完整行
+	lines := strings.Split(string(buf2), "\n")
+	var ticks []int
+	if len(lines) > 2 {
+		for _, line := range lines[1 : len(lines)-1] {
+			var n int
+			if _, err := fmt.Sscanf(line, "TICK %d", &n); err != nil {
+				t.Fatalf("unexpected output line %q", line)
+			}
+			ticks = append(ticks, n)
+		}
+	}
+	if len(ticks) < 100 {
+		t.Fatalf("expected >=100 ticks after adoption, got %d", len(ticks))
+	}
+	// 缓冲送达：首个 tick 不得跳过无读者窗口（容忍在途 chunk 的少量序号）
+	if ticks[0] > lastSeen+15 {
+		t.Fatalf("output gap across adoption: lastSeen=%d first=%d", lastSeen, ticks[0])
+	}
+	for i := 1; i < len(ticks); i++ {
+		if ticks[i] != ticks[i-1]+1 {
+			t.Fatalf("output not continuous: tick[%d]=%d after %d", i, ticks[i], ticks[i-1])
+		}
+	}
 }
