@@ -93,15 +93,24 @@ func TestRestartAfterCrashStatusStopped(t *testing.T) {
 	app := newTestApp(t)
 	id := startCrashing(t, app, "crash2")
 
+	// 状态必须在锁内读：getScript 返回活指针，锁外读字段与 watchProcess 的写竞争
+	readStatus := func() string {
+		app.mu.RLock()
+		defer app.mu.RUnlock()
+		if item, ok := app.scripts[id]; ok {
+			return item.Status
+		}
+		return ""
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if item, ok := app.getScript(id); ok && item.Status == "stopped" {
+		if readStatus() == "stopped" {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if item, _ := app.getScript(id); item.Status != "stopped" {
-		t.Fatalf("status did not flip to stopped in time: %s", item.Status)
+	if s := readStatus(); s != "stopped" {
+		t.Fatalf("status did not flip to stopped in time: %s", s)
 	}
 
 	view, err := app.restartScript(id)
