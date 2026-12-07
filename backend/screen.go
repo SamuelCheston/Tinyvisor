@@ -61,6 +61,7 @@ type paneInfo struct {
 	dead   bool
 	status int
 	pid    int
+	piped  bool
 }
 
 func NewScreenManager(logDir string) (*ScreenManager, error) {
@@ -105,6 +106,11 @@ func (sm *ScreenManager) killSession(sock string) {
 
 func (sm *ScreenManager) removeSessionFiles(id string) {
 	_ = os.Remove(sm.sockPath(id))
+	// 守护循环里的 cat 可能阻塞在 open(FIFO) 等待读者（会话在无读者时死亡）：
+	// 短暂非阻塞打开一次释放它，cat 随后读到 EOF 退出，避免留下孤儿进程。
+	if f, err := os.OpenFile(sm.fifoPath(id), os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+		_ = f.Close()
+	}
 	_ = os.Remove(sm.fifoPath(id))
 }
 
@@ -112,15 +118,15 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// queryPane 一次查询 pane 的存活、退出码与进程 PID。用 "|" 分隔避免空字段被吞。
+// queryPane 一次查询 pane 的存活、退出码、进程 PID 与管道状态。用 "|" 分隔避免空字段被吞。
 func (sm *ScreenManager) queryPane(sock string) (paneInfo, error) {
 	out, err := sm.tmuxCmd(sock, "display-message", "-p", "-t", tmuxPaneTarget,
-		"#{pane_dead}|#{pane_dead_status}|#{pane_pid}").Output()
+		"#{pane_dead}|#{pane_dead_status}|#{pane_pid}|#{pane_pipe}").Output()
 	if err != nil {
 		return paneInfo{}, err
 	}
 	fields := strings.Split(strings.TrimSpace(string(out)), "|")
-	if len(fields) != 3 {
+	if len(fields) != 4 {
 		return paneInfo{}, fmt.Errorf("unexpected pane info: %q", string(out))
 	}
 	status, _ := strconv.Atoi(fields[1])
@@ -132,13 +138,18 @@ func (sm *ScreenManager) queryPane(sock string) (paneInfo, error) {
 			return paneInfo{}, fmt.Errorf("unexpected pane pid: %q", fields[2])
 		}
 	}
-	return paneInfo{dead: fields[0] == "1", status: status, pid: pid}, nil
+	return paneInfo{dead: fields[0] == "1", status: status, pid: pid, piped: fields[3] == "1"}, nil
 }
 
 // openPipe 把 pane 的原始输出导入 FIFO，由 Go 侧消费（写日志 + 广播订阅者）。
+// cat 外裹守护循环：读者（Go 侧）死亡时 cat 因 EPIPE 非零退出，循环重新打开
+// FIFO 阻塞等待新读者，期间输出由 tmux server 用户态缓冲、不丢失（至多丢读者
+// 死亡瞬间在途的一个 chunk）；pane/server 死亡时 cat 读到 EOF 零退出，break
+// 结束循环。socket 文件由 Go 侧清理时删除，作为循环的终止条件之一。
 func (sm *ScreenManager) openPipe(sock, fifoPath string) error {
-	out, err := sm.tmuxCmd(sock, "pipe-pane", "-t", tmuxPaneTarget, "-o",
-		"cat > "+shellQuote(fifoPath)).CombinedOutput()
+	cmd := "trap \"\" PIPE; while [ -S " + shellQuote(sock) + " ]; do cat > " +
+		shellQuote(fifoPath) + " && break; done"
+	out, err := sm.tmuxCmd(sock, "pipe-pane", "-t", tmuxPaneTarget, "-o", cmd).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("pipe-pane failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -175,15 +186,19 @@ func (sm *ScreenManager) adoptSession(id, sock string) error {
 	}
 
 	fifoPath := sm.fifoPath(id)
-	_ = os.Remove(fifoPath)
-	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-		return err
-	}
-	// 先关掉旧管道（旧 cat 可能还挂着），再开新管道
-	_ = sm.tmuxCmd(sock, "pipe-pane", "-t", tmuxPaneTarget).Run()
-	if err := sm.openPipe(sock, fifoPath); err != nil {
-		if latest, qerr := sm.queryPane(sock); qerr != nil || !latest.dead {
+	// 管道守护循环仍在运行且 FIFO 存在时直接复用：重建管道会丢掉无读者窗口
+	// 期间 tmux 缓冲的输出；复用时打开 FIFO 即唤醒阻塞等待的 cat 续传。
+	if _, statErr := os.Stat(fifoPath); !(info.piped && statErr == nil) {
+		_ = os.Remove(fifoPath)
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
 			return err
+		}
+		// 先关掉旧管道（旧 cat 可能还挂着），再开新管道
+		_ = sm.tmuxCmd(sock, "pipe-pane", "-t", tmuxPaneTarget).Run()
+		if err := sm.openPipe(sock, fifoPath); err != nil {
+			if latest, qerr := sm.queryPane(sock); qerr != nil || !latest.dead {
+				return err
+			}
 		}
 	}
 	f, err := os.OpenFile(fifoPath, os.O_RDWR, 0600)
@@ -342,6 +357,13 @@ func (sm *ScreenManager) monitorSession(id string, session *scriptSession) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for range ticker.C {
+		// 会话已被放弃（如测试模拟管理器死亡）时直接退出，不得清理他人会话
+		sm.mu.Lock()
+		owned := sm.sessions[id] == session
+		sm.mu.Unlock()
+		if !owned {
+			return
+		}
 		info, err := sm.queryPane(session.sockPath)
 		if err != nil {
 			sm.finalize(id, session, "\n[SYSTEM] tmux session lost\n")
@@ -360,6 +382,13 @@ func (sm *ScreenManager) monitorSession(id string, session *scriptSession) {
 
 func (sm *ScreenManager) finalize(id string, session *scriptSession, msg string) {
 	session.once.Do(func() {
+		// 只清理自己仍持有的会话：被放弃的旧会话（管理器换代）不得误杀新会话
+		sm.mu.Lock()
+		owned := sm.sessions[id] == session
+		sm.mu.Unlock()
+		if !owned {
+			return
+		}
 		_, _ = session.logger.Write([]byte(msg))
 		sm.killSession(session.sockPath)
 		_ = session.fifo.Close()
