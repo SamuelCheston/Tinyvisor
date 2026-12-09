@@ -78,6 +78,20 @@ type ServiceStatus = {
   canInstall: boolean
 }
 
+const DELETE_REVEAL_DELAY_MS = 1000
+const DELETE_COUNTDOWN_MS = 5000
+const DELETE_EXTRA_MS = 3000
+
+type PendingDelete = {
+  key: string
+  ids: string[]
+  label: string
+  removeWorkDir: boolean
+  force: boolean
+  revealAt: number
+  executeAt: number
+}
+
 const FilesDialog = lazy(() => import('./FilesDialog'))
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? ''
@@ -228,13 +242,18 @@ function App() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('后端连接中...')
   const [bulkIds, setBulkIds] = useState<Set<string>>(new Set())
-  const [deleteAsk, setDeleteAsk] = useState<{ ids: string[]; names: string } | null>(null)
+  const [pendingDeletes, setPendingDeletes] = useState<PendingDelete[]>([])
+  const [now, setNow] = useState(() => Date.now())
+  const [deleteReveal, setDeleteReveal] = useState(false)
+  const [bulkDeleteReveal, setBulkDeleteReveal] = useState(false)
   const [deleteDirWarn, setDeleteDirWarn] = useState<{ ids: string[]; workDirs: string[] } | null>(
     null,
   )
-  const [deleteRiskWarn, setDeleteRiskWarn] = useState<{ ids: string[]; items: string[] } | null>(
-    null,
-  )
+  const [deleteRiskWarn, setDeleteRiskWarn] = useState<{
+    pending: PendingDelete
+    ids: string[]
+    items: string[]
+  } | null>(null)
 
   const [pairingOpen, setPairingOpen] = useState(!Cookies.get('minivisor_key'))
   const [pin, setPin] = useState('')
@@ -243,6 +262,11 @@ function App() {
   const selectedScript = useMemo(
     () => scripts.find((script) => script.id === selectedId) ?? null,
     [scripts, selectedId],
+  )
+
+  const visiblePendingDeletes = useMemo(
+    () => pendingDeletes.filter((item) => item.revealAt <= now),
+    [pendingDeletes, now],
   )
 
   async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -485,11 +509,16 @@ function App() {
     }
   }
 
-  async function handleDelete() {
+  function handleDelete() {
     if (!selectedScript) {
       return
     }
-    askDelete([selectedScript.id])
+    if (!deleteReveal) {
+      setDeleteReveal(true)
+      return
+    }
+    setDeleteReveal(false)
+    scheduleDelete([selectedScript.id], false)
   }
 
   function handleCreateNew() {
@@ -515,25 +544,42 @@ function App() {
     }
   }
 
-  function askDelete(ids: string[]) {
+  function scheduleDelete(ids: string[], removeWorkDir: boolean, force = false) {
     if (ids.length === 0) return
     setError('')
-    setDeleteAsk({
-      ids,
-      names: ids.map((id) => scripts.find((s) => s.id === id)?.name ?? id).join('、'),
-    })
+    const start = Date.now()
+    const revealAt = start + DELETE_REVEAL_DELAY_MS
+    setPendingDeletes((prev) => [
+      ...prev,
+      {
+        key: `${start}-${Math.random()}`,
+        ids,
+        label: ids.map((id) => scripts.find((s) => s.id === id)?.name ?? id).join('、'),
+        removeWorkDir,
+        force,
+        revealAt,
+        executeAt: revealAt + DELETE_COUNTDOWN_MS + DELETE_EXTRA_MS,
+      },
+    ])
   }
 
-  function askDeleteWorkDir() {
-    if (!deleteAsk) return
+  function undoDelete(key: string) {
+    setPendingDeletes((prev) => prev.filter((item) => item.key !== key))
+  }
+
+  function askDeleteWorkDir(ids: string[]) {
+    if (ids.length === 0) return
+    setError('')
+    setDeleteReveal(false)
+    setBulkDeleteReveal(false)
     const workDirs = Array.from(
-      new Set(deleteAsk.ids.map((id) => scripts.find((s) => s.id === id)?.workDir ?? '')),
+      new Set(ids.map((id) => scripts.find((s) => s.id === id)?.workDir ?? '')),
     ).filter(Boolean)
-    setDeleteAsk(null)
-    setDeleteDirWarn({ ids: deleteAsk.ids, workDirs })
+    setDeleteDirWarn({ ids, workDirs })
   }
 
-  async function runDelete(ids: string[], removeWorkDir: boolean, force = false) {
+  async function executeDelete(pending: PendingDelete) {
+    const { ids, removeWorkDir, force } = pending
     setActioning(true)
     setError('')
     const failed: string[] = []
@@ -568,7 +614,11 @@ function App() {
     setActioning(false)
 
     if (guarded.length > 0) {
-      setDeleteRiskWarn({ ids: guarded.map((item) => item.id), items: guarded.map((item) => item.label) })
+      setDeleteRiskWarn({
+        pending,
+        ids: guarded.map((item) => item.id),
+        items: guarded.map((item) => item.label),
+      })
     }
 
     const messages: string[] = []
@@ -583,11 +633,32 @@ function App() {
     }
   }
 
+  useEffect(() => {
+    if (pendingDeletes.length === 0) return
+    const timer = setInterval(() => setNow(Date.now()), 500)
+    return () => clearInterval(timer)
+  }, [pendingDeletes.length])
+
+  useEffect(() => {
+    const due = pendingDeletes.filter((item) => item.executeAt <= now)
+    if (due.length === 0) return
+    setPendingDeletes((prev) => prev.filter((item) => item.executeAt > now))
+    due.forEach((item) => {
+      void executeDelete(item)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [now, pendingDeletes])
+
   async function runBulk(action: 'start' | 'stop' | 'kill' | 'delete') {
     const ids = Array.from(bulkIds)
     if (ids.length === 0) return
     if (action === 'delete') {
-      askDelete(ids)
+      if (!bulkDeleteReveal) {
+        setBulkDeleteReveal(true)
+        return
+      }
+      setBulkDeleteReveal(false)
+      scheduleDelete(ids, false)
       return
     }
 
@@ -704,17 +775,32 @@ function App() {
                           Kill
                         </Button>
                       </Tooltip>
-                      <Tooltip title="批量停止并删除">
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          color="inherit"
-                          disabled={actioning}
-                          onClick={() => runBulk('delete')}
-                        >
-                          删除
-                        </Button>
-                      </Tooltip>
+                      <Box sx={{ display: 'flex', gap: 1 }}>
+                        <Tooltip title="批量停止并删除">
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            color="inherit"
+                            disabled={actioning}
+                            onClick={() => runBulk('delete')}
+                          >
+                            删除
+                          </Button>
+                        </Tooltip>
+                        <Tooltip title="批量彻底删除（连同运行目录）">
+                          <Button
+                            className="tv-thorough"
+                            size="small"
+                            variant="outlined"
+                            color="error"
+                            sx={{ display: bulkDeleteReveal ? 'inline-flex' : 'none' }}
+                            disabled={actioning}
+                            onClick={() => askDeleteWorkDir(Array.from(bulkIds))}
+                          >
+                            彻底删除
+                          </Button>
+                        </Tooltip>
+                      </Box>
                     </Stack>
                   )}
                 </Stack>
@@ -882,14 +968,25 @@ function App() {
                   >
                     Kill
                   </Button>
-                  <Button
-                    variant="outlined"
-                    color="inherit"
-                    onClick={handleDelete}
-                    disabled={!selectedScript || actioning}
-                  >
-                    停止并删除
-                  </Button>
+                  <Box sx={{ display: 'flex', gap: 1 }}>
+                    <Button
+                      variant="outlined"
+                      color="inherit"
+                      onClick={handleDelete}
+                      disabled={!selectedScript || actioning}
+                    >
+                      停止并删除
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      color="error"
+                      sx={{ display: deleteReveal ? 'inline-flex' : 'none' }}
+                      onClick={() => selectedScript && askDeleteWorkDir([selectedScript.id])}
+                      disabled={!selectedScript || actioning}
+                    >
+                      彻底删除
+                    </Button>
+                  </Box>
                 </Stack>
 
                 {selectedScript ? (
@@ -1095,42 +1192,13 @@ function App() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={Boolean(deleteAsk)} onClose={() => setDeleteAsk(null)} maxWidth="xs" fullWidth>
-        <DialogTitle>删除脚本</DialogTitle>
-        <DialogContent>
-          <DialogContentText>
-            即将删除：{deleteAsk?.names}
-          </DialogContentText>
-          <DialogContentText sx={{ mt: 1 }}>
-            只删除实例会保留运行目录里的文件；连同运行目录删除会一并清空该目录。
-          </DialogContentText>
-        </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 3 }}>
-          <Button onClick={() => setDeleteAsk(null)}>取消</Button>
-          <Button
-            variant="outlined"
-            color="inherit"
-            onClick={() => {
-              const ids = deleteAsk?.ids ?? []
-              setDeleteAsk(null)
-              void runDelete(ids, false)
-            }}
-          >
-            只删除实例
-          </Button>
-          <Button variant="contained" color="error" onClick={askDeleteWorkDir}>
-            连同运行目录删除
-          </Button>
-        </DialogActions>
-      </Dialog>
-
       <Dialog
         open={Boolean(deleteDirWarn)}
         onClose={() => setDeleteDirWarn(null)}
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle>确认删除运行目录</DialogTitle>
+        <DialogTitle>彻底删除</DialogTitle>
         <DialogContent>
           <Alert severity="warning" sx={{ mb: 2 }}>
             以下运行目录及其中的所有文件将被永久删除，无法恢复。
@@ -1153,10 +1221,10 @@ function App() {
             onClick={() => {
               const ids = deleteDirWarn?.ids ?? []
               setDeleteDirWarn(null)
-              void runDelete(ids, true)
+              scheduleDelete(ids, true)
             }}
           >
-            永久删除
+            彻底删除
           </Button>
         </DialogActions>
       </Dialog>
@@ -1188,15 +1256,55 @@ function App() {
             variant="contained"
             color="error"
             onClick={() => {
-              const ids = deleteRiskWarn?.ids ?? []
+              const warn = deleteRiskWarn
               setDeleteRiskWarn(null)
-              void runDelete(ids, true, true)
+              if (warn) {
+                void executeDelete({ ...warn.pending, ids: warn.ids, force: true })
+              }
             }}
           >
             仍然删除
           </Button>
         </DialogActions>
       </Dialog>
+
+      {visiblePendingDeletes.length > 0 && (
+        <Stack
+          spacing={1}
+          sx={{
+            position: 'fixed',
+            left: 0,
+            right: 0,
+            bottom: 16,
+            alignItems: 'center',
+            zIndex: 1400,
+            pointerEvents: 'none',
+          }}
+        >
+          {visiblePendingDeletes.map((item) => {
+            const countdown = Math.max(
+              0,
+              Math.ceil((item.executeAt - now - DELETE_EXTRA_MS) / DELETE_COUNTDOWN_MS) *
+                (DELETE_COUNTDOWN_MS / 1000),
+            )
+            return (
+              <Alert
+                key={item.key}
+                severity="warning"
+                sx={{ pointerEvents: 'auto', maxWidth: '90vw' }}
+                action={
+                  <Button color="inherit" size="small" onClick={() => undoDelete(item.key)}>
+                    撤销
+                  </Button>
+                }
+              >
+                {item.removeWorkDir ? '彻底删除' : '删除'}：{item.label}{' '}
+                {countdown > 0 ? `将在 ${countdown} 秒后执行` : '即将执行'}
+              </Alert>
+            )
+          })}
+        </Stack>
+      )}
     </Box>
   )
 }
