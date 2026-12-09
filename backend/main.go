@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -14,10 +15,12 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -117,9 +120,10 @@ type App struct {
 	scriptFiles string
 	screenMgr   *ScreenManager
 
-	mu       sync.RWMutex
-	scripts  map[string]*ManagedScript
-	upgrader websocket.Upgrader
+	mu           sync.RWMutex
+	scripts      map[string]*ManagedScript
+	shuttingDown bool
+	upgrader     websocket.Upgrader
 
 	configMu sync.Mutex
 	fileMu   sync.Mutex
@@ -479,21 +483,71 @@ func (a *App) updateScript(id string, payload ScriptPayload) (ScriptView, error)
 	return view, nil
 }
 
-func (a *App) deleteScript(id string) error {
+// workDirRisk 描述递归删除该运行目录会波及的高风险范围；为空表示无特殊风险。
+func workDirRisk(dir string, dataRoot string) string {
+	clean := filepath.Clean(dir)
+	if clean == string(filepath.Separator) {
+		return "运行目录是文件系统根目录"
+	}
+
+	dataRoot = filepath.Clean(dataRoot)
+	if clean == dataRoot || strings.HasPrefix(dataRoot, clean+string(filepath.Separator)) {
+		return "运行目录包含 Tinyvisor 自身数据目录"
+	}
+
+	return ""
+}
+
+// guardError 表示本次操作命中护栏，需要调用方显式确认后才继续。
+type guardError struct {
+	risk string
+}
+
+func (e *guardError) Error() string { return e.risk }
+
+// deleteScript 删除脚本记录。removeWorkDir 为 true 时同时递归删除其运行目录；
+// 若该目录仍被其他脚本引用，则保留目录并把 workDirKept 置为 true。
+// 命中高风险护栏时返回 *guardError，除非 force 为 true。
+func (a *App) deleteScript(id string, removeWorkDir bool, force bool) (workDirKept bool, err error) {
 	if _, err := a.stopScriptAndWait(id, true); err != nil && err.Error() != "脚本当前未运行" {
-		return err
+		return false, err
 	}
 
 	a.mu.Lock()
-	if _, ok := a.scripts[id]; !ok {
+	item, ok := a.scripts[id]
+	if !ok {
 		a.mu.Unlock()
-		return errors.New("脚本不存在")
+		return false, errors.New("脚本不存在")
+	}
+	workDir := item.Config.WorkDir
+	shared := false
+	if removeWorkDir {
+		for otherID, other := range a.scripts {
+			if otherID != id && other.Config.WorkDir == workDir {
+				shared = true
+				break
+			}
+		}
+		if !shared && !force {
+			if risk := workDirRisk(workDir, filepath.Dir(a.storePath)); risk != "" {
+				a.mu.Unlock()
+				return false, &guardError{risk: risk}
+			}
+		}
 	}
 	delete(a.scripts, id)
 	a.mu.Unlock()
 
 	_ = os.Remove(a.scriptPath(id))
-	return a.saveScripts()
+	if err := a.saveScripts(); err != nil {
+		return false, err
+	}
+
+	if !removeWorkDir || shared {
+		return shared, nil
+	}
+
+	return false, os.RemoveAll(workDir)
 }
 
 func (a *App) getScript(id string) (*ManagedScript, bool) {
@@ -570,6 +624,10 @@ func (a *App) startScript(id string) (ScriptView, error) {
 	if !ok {
 		a.mu.Unlock()
 		return ScriptView{}, errors.New("脚本不存在")
+	}
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return ScriptView{}, errors.New("Tinyvisor 正在关闭")
 	}
 	if item.Status == "running" {
 		view := toScriptView(item)
@@ -1060,7 +1118,15 @@ func setupLogging(logsDir string) {
 func main() {
 	serviceInstall := flag.String("service-install", "", "Install as a system service (systemd or openrc)")
 	noTUI := flag.Bool("no-tui", false, "Disable interactive terminal UI")
+	containerMode := flag.Bool("container", false, "Run without a terminal UI and close tmux sessions on shutdown")
 	flag.Parse()
+
+	var shutdown context.Context
+	if *containerMode {
+		var stopSignals context.CancelFunc
+		shutdown, stopSignals = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopSignals()
+	}
 
 	// 提前获取运行目录以设置日志
 	wd, _ := os.Getwd()
@@ -1098,7 +1164,7 @@ func main() {
 	}
 
 	var tui *TUI
-	if !*noTUI && isatty.IsTerminal(os.Stdout.Fd()) {
+	if !*containerMode && !*noTUI && isatty.IsTerminal(os.Stdout.Fd()) {
 		tui = NewTUI(app)
 		gin.DefaultWriter = tui.GetLogWriter()
 		gin.DefaultErrorWriter = tui.GetLogWriter()
@@ -1247,8 +1313,16 @@ func main() {
 		})
 
 		api.DELETE("/scripts/:id", func(c *gin.Context) {
-			err := app.deleteScript(c.Param("id"))
+			removeWorkDir := c.Query("deleteWorkDir") == "true"
+			force := c.Query("force") == "true"
+			workDirKept, err := app.deleteScript(c.Param("id"), removeWorkDir, force)
 			if err != nil {
+				var guard *guardError
+				if errors.As(err, &guard) {
+					c.JSON(http.StatusConflict, gin.H{"error": guard.risk, "guard": true})
+					return
+				}
+
 				status := http.StatusBadRequest
 				if err.Error() == "脚本不存在" {
 					status = http.StatusNotFound
@@ -1257,7 +1331,11 @@ func main() {
 				return
 			}
 
-			c.JSON(http.StatusOK, gin.H{"message": "删除成功"})
+			message := "删除成功"
+			if workDirKept {
+				message = "实例已删除，运行目录仍被其他脚本使用，未删除"
+			}
+			c.JSON(http.StatusOK, gin.H{"message": message, "workDirKept": workDirKept})
 		})
 
 		api.POST("/scripts/:id/start", func(c *gin.Context) {
@@ -1522,8 +1600,32 @@ func main() {
 			fmt.Printf("Pairing PIN: %s\n", pinStatus)
 		}
 
-		if err := r.Run(address); err != nil {
+		if *containerMode {
+			if err := app.runContainer(shutdown, address, r); err != nil {
+				panic(err)
+			}
+		} else if err := r.Run(address); err != nil {
 			panic(err)
 		}
 	}
+}
+
+func (a *App) runContainer(shutdown context.Context, address string, handler http.Handler) error {
+	server := &http.Server{Addr: address, Handler: handler}
+	serverError := make(chan error, 1)
+	go func() { serverError <- server.ListenAndServe() }()
+
+	var err error
+	select {
+	case err = <-serverError:
+	case <-shutdown.Done():
+		err = server.Close()
+	}
+
+	// Serialize with script starts, including automatic restarts, before closing sessions.
+	a.mu.Lock()
+	a.shuttingDown = true
+	a.mu.Unlock()
+	a.screenMgr.closeSessions()
+	return err
 }

@@ -1,0 +1,17 @@
+**
+!backend/
+backend/*
+!backend/*.go
+!backend/go.mod
+!backend/go.sum
+!frontend/
+frontend/*
+!frontend/index.html
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/tsconfig*.json
+!frontend/vite.config.ts
+!frontend/public/
+!frontend/public/**
+!frontend/src/
+!frontend/src/**

@@ -228,6 +228,13 @@ function App() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('后端连接中...')
   const [bulkIds, setBulkIds] = useState<Set<string>>(new Set())
+  const [deleteAsk, setDeleteAsk] = useState<{ ids: string[]; names: string } | null>(null)
+  const [deleteDirWarn, setDeleteDirWarn] = useState<{ ids: string[]; workDirs: string[] } | null>(
+    null,
+  )
+  const [deleteRiskWarn, setDeleteRiskWarn] = useState<{ ids: string[]; items: string[] } | null>(
+    null,
+  )
 
   const [pairingOpen, setPairingOpen] = useState(!Cookies.get('minivisor_key'))
   const [pin, setPin] = useState('')
@@ -261,7 +268,9 @@ function App() {
     }
 
     if (!response.ok) {
-      throw new Error(data.error ?? '请求失败')
+      const error = new Error(data.error ?? '请求失败') as Error & { guard?: boolean }
+      error.guard = data.guard === true
+      throw error
     }
 
     return data as T
@@ -477,21 +486,10 @@ function App() {
   }
 
   async function handleDelete() {
-    if (!selectedScript || !window.confirm(`确认删除脚本“${selectedScript.name}”吗？`)) {
+    if (!selectedScript) {
       return
     }
-
-    setActioning(true)
-    setError('')
-    try {
-      await fetchJson(`/api/scripts/${selectedScript.id}`, { method: 'DELETE' })
-      setSelectedId(null)
-      await loadScripts()
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setActioning(false)
-    }
+    askDelete([selectedScript.id])
   }
 
   function handleCreateNew() {
@@ -517,14 +515,80 @@ function App() {
     }
   }
 
+  function askDelete(ids: string[]) {
+    if (ids.length === 0) return
+    setError('')
+    setDeleteAsk({
+      ids,
+      names: ids.map((id) => scripts.find((s) => s.id === id)?.name ?? id).join('、'),
+    })
+  }
+
+  function askDeleteWorkDir() {
+    if (!deleteAsk) return
+    const workDirs = Array.from(
+      new Set(deleteAsk.ids.map((id) => scripts.find((s) => s.id === id)?.workDir ?? '')),
+    ).filter(Boolean)
+    setDeleteAsk(null)
+    setDeleteDirWarn({ ids: deleteAsk.ids, workDirs })
+  }
+
+  async function runDelete(ids: string[], removeWorkDir: boolean, force = false) {
+    setActioning(true)
+    setError('')
+    const failed: string[] = []
+    const kept: string[] = []
+    const guarded: { id: string; label: string }[] = []
+    for (const id of ids) {
+      const script = scripts.find((s) => s.id === id)
+      const name = script?.name ?? id
+      try {
+        const data = await fetchJson<{ workDirKept?: boolean }>(
+          `/api/scripts/${id}?deleteWorkDir=${removeWorkDir}&force=${force}`,
+          { method: 'DELETE' },
+        )
+        if (data.workDirKept) {
+          kept.push(name)
+        }
+      } catch (err) {
+        const error = err as Error & { guard?: boolean }
+        if (error.guard) {
+          guarded.push({ id, label: `${name}：${script?.workDir ?? ''}（${error.message}）` })
+        } else {
+          failed.push(`${name}: ${error.message}`)
+        }
+      }
+    }
+
+    setBulkIds(new Set())
+    if (ids.includes(selectedId ?? '')) {
+      setSelectedId(null)
+    }
+    await loadScripts()
+    setActioning(false)
+
+    if (guarded.length > 0) {
+      setDeleteRiskWarn({ ids: guarded.map((item) => item.id), items: guarded.map((item) => item.label) })
+    }
+
+    const messages: string[] = []
+    if (kept.length > 0) {
+      messages.push(`运行目录仍被其他脚本使用，未删除：${kept.join('、')}`)
+    }
+    if (failed.length > 0) {
+      messages.push(`其中 ${failed.length} 个失败：\n${failed.join('\n')}`)
+    }
+    if (messages.length > 0) {
+      setError(messages.join('\n'))
+    }
+  }
+
   async function runBulk(action: 'start' | 'stop' | 'kill' | 'delete') {
     const ids = Array.from(bulkIds)
     if (ids.length === 0) return
     if (action === 'delete') {
-      const names = ids
-        .map((id) => scripts.find((s) => s.id === id)?.name ?? id)
-        .join('、')
-      if (!window.confirm(`确认批量删除 ${ids.length} 个脚本：${names} 吗？`)) return
+      askDelete(ids)
+      return
     }
 
     setActioning(true)
@@ -532,11 +596,7 @@ function App() {
     const failed: string[] = []
     for (const id of ids) {
       try {
-        if (action === 'delete') {
-          await fetchJson(`/api/scripts/${id}`, { method: 'DELETE' })
-        } else {
-          await fetchJson(`/api/scripts/${id}/${action}`, { method: 'POST' })
-        }
+        await fetchJson(`/api/scripts/${id}/${action}`, { method: 'POST' })
       } catch (err) {
         failed.push(`${id}: ${(err as Error).message}`)
       }
@@ -1031,6 +1091,109 @@ function App() {
             disabled={actioning || pin.length !== 4}
           >
             {actioning ? '配对中...' : '开始配对'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={Boolean(deleteAsk)} onClose={() => setDeleteAsk(null)} maxWidth="xs" fullWidth>
+        <DialogTitle>删除脚本</DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            即将删除：{deleteAsk?.names}
+          </DialogContentText>
+          <DialogContentText sx={{ mt: 1 }}>
+            只删除实例会保留运行目录里的文件；连同运行目录删除会一并清空该目录。
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setDeleteAsk(null)}>取消</Button>
+          <Button
+            variant="outlined"
+            color="inherit"
+            onClick={() => {
+              const ids = deleteAsk?.ids ?? []
+              setDeleteAsk(null)
+              void runDelete(ids, false)
+            }}
+          >
+            只删除实例
+          </Button>
+          <Button variant="contained" color="error" onClick={askDeleteWorkDir}>
+            连同运行目录删除
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteDirWarn)}
+        onClose={() => setDeleteDirWarn(null)}
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle>确认删除运行目录</DialogTitle>
+        <DialogContent>
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            以下运行目录及其中的所有文件将被永久删除，无法恢复。
+          </Alert>
+          <List dense>
+            {deleteDirWarn?.workDirs.map((dir) => (
+              <ListItemText
+                key={dir}
+                primary={dir}
+                slotProps={{ primary: { sx: { fontFamily: 'ui-monospace, monospace', fontSize: 13 } } }}
+              />
+            ))}
+          </List>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setDeleteDirWarn(null)}>取消</Button>
+          <Button
+            variant="contained"
+            color="error"
+            onClick={() => {
+              const ids = deleteDirWarn?.ids ?? []
+              setDeleteDirWarn(null)
+              void runDelete(ids, true)
+            }}
+          >
+            永久删除
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteRiskWarn)}
+        onClose={() => setDeleteRiskWarn(null)}
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle>高风险删除</DialogTitle>
+        <DialogContent>
+          <Alert severity="error" sx={{ mb: 2 }}>
+            以下运行目录的删除范围超出该脚本自身，可能影响系统或 Tinyvisor 本身。
+          </Alert>
+          <List dense>
+            {deleteRiskWarn?.items.map((item) => (
+              <ListItemText
+                key={item}
+                primary={item}
+                slotProps={{ primary: { sx: { fontFamily: 'ui-monospace, monospace', fontSize: 13 } } }}
+              />
+            ))}
+          </List>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setDeleteRiskWarn(null)}>取消</Button>
+          <Button
+            variant="contained"
+            color="error"
+            onClick={() => {
+              const ids = deleteRiskWarn?.ids ?? []
+              setDeleteRiskWarn(null)
+              void runDelete(ids, true, true)
+            }}
+          >
+            仍然删除
           </Button>
         </DialogActions>
       </Dialog>

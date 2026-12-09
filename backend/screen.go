@@ -402,6 +402,19 @@ func (sm *ScreenManager) finalize(id string, session *scriptSession, msg string)
 	})
 }
 
+func (sm *ScreenManager) closeSessions() {
+	sm.mu.Lock()
+	sessions := make(map[string]*scriptSession, len(sm.sessions))
+	for id, session := range sm.sessions {
+		sessions[id] = session
+	}
+	sm.mu.Unlock()
+
+	for id, session := range sessions {
+		sm.finalize(id, session, "\n[SYSTEM] Tinyvisor container shutting down\n")
+	}
+}
+
 func (sm *ScreenManager) signal(id string, sig syscall.Signal) error {
 	sm.mu.Lock()
 	session, ok := sm.sessions[id]
