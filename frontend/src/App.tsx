@@ -987,6 +987,9 @@ function App() {
                       彻底删除
                     </Button>
                   </Box>
+                  <Button variant="outlined" onClick={() => setFilesOpen(true)}>
+                    文件管理
+                  </Button>
                 </Stack>
 
                 {selectedScript ? (
@@ -1042,6 +1045,22 @@ function App() {
                     选择一个脚本后可查看日志。
                   </Box>
                 )}
+              </Stack>
+            </Paper>
+
+            <Paper elevation={2} sx={{ p: 3 }}>
+              <Stack spacing={2}>
+                <Box>
+                  <Typography variant="h6">文件管理</Typography>
+                  <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+                    展开服务器目录中的文件，点击文件即可查看或编辑。
+                    {selectedScript ? `当前脚本运行目录：${selectedScript.workDir}` : ''}
+                  </Typography>
+                </Box>
+
+                <Suspense fallback={<CircularProgress aria-label="正在加载文件浏览器" />}>
+                  <FilesDialog key={pairingOpen ? 'unpaired' : 'paired'} inline fetchJson={fetchJson} />
+                </Suspense>
               </Stack>
             </Paper>
           </Stack>

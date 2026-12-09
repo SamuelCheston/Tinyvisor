@@ -65,9 +65,10 @@ function applyEditorChanges(content: string, update: ViewUpdate, newLine: string
   return parts.join('')
 }
 
-export default function FilesDialog({ fetchJson, onClose }: {
+export default function FilesDialog({ fetchJson, onClose, inline = false }: {
   fetchJson: <T>(path: string, init?: RequestInit) => Promise<T>
-  onClose: () => void
+  onClose?: () => void
+  inline?: boolean
 }) {
   const [directories, setDirectories] = useState<Record<string, FileEntry[]>>({})
   const [file, setFile] = useState<OpenFile | null>(null)
@@ -143,7 +144,7 @@ export default function FilesDialog({ fetchJson, onClose }: {
   }
 
   function close() {
-    if (!saving && mayDiscard()) onClose()
+    if (!saving && mayDiscard()) onClose?.()
   }
 
   function renderEntry(entry: FileEntry) {
@@ -172,87 +173,91 @@ export default function FilesDialog({ fetchJson, onClose }: {
     )
   }
 
+  const body = (
+    <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(220px, 1fr) minmax(0, 3fr)' }, gap: 2 }}>
+      <Stack spacing={1} sx={{ overflow: 'auto', maxHeight: { xs: '28vh', md: '65vh' } }}>
+        <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <Typography variant="subtitle2">服务器目录</Typography>
+          <Button size="small" onClick={() => loadDirectory('/')}>刷新根目录</Button>
+        </Stack>
+        {treeError && <Alert severity="error">{treeError}</Alert>}
+        {!directories['/'] && !treeError && <CircularProgress size={20} aria-label="正在读取目录" />}
+        <SimpleTreeView
+          aria-label="服务器目录"
+          defaultExpandedItems={['/']}
+          selectedItems={file?.path ?? null}
+          onItemExpansionToggle={(_event, itemId, expanded) => {
+            if (expanded) loadDirectory(itemId)
+          }}
+          onItemSelectionToggle={(_event, itemId, selected) => {
+            if (!selected) return
+            const path = itemId.slice(0, itemId.lastIndexOf('/')) || '/'
+            const entry = directories[path]?.find((child) => child.path === itemId)
+            if (entry && !entry.directory) void openFile(entry.path)
+          }}
+        >
+          {renderEntry({ path: '/', name: '/', directory: true })}
+        </SimpleTreeView>
+      </Stack>
+
+      <Stack spacing={1.5} sx={{ minWidth: 0 }}>
+        {fileError && <Alert severity="error">{fileError}</Alert>}
+        {saved && <Alert severity="success">文件已保存</Alert>}
+        {opening && <CircularProgress size={20} aria-label="正在读取文件" />}
+        {file ? (
+          <>
+            <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
+              <Typography variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>{file.path}</Typography>
+              <Stack direction="row" spacing={1}>
+                <Button disabled={opening || saving} onClick={() => void openFile(file.path)}>重新打开</Button>
+                {editing ? (
+                  <>
+                    <Button disabled={saving || opening} onClick={() => {
+                      setDraft(file.content)
+                      setEditing(false)
+                      setFileError('')
+                    }}>取消</Button>
+                    <Button variant="contained" disabled={!dirty || saving || opening} onClick={() => void save()}>
+                      {saving ? '保存中…' : '保存'}
+                    </Button>
+                  </>
+                ) : (
+                  <Button variant="outlined" disabled={opening} onClick={() => {
+                    setEditing(true)
+                    setSaved(false)
+                  }}>编辑</Button>
+                )}
+              </Stack>
+            </Stack>
+            <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1, overflow: 'hidden' }}>
+              <CodeMirror
+                key={`${file.path}:${file.revision}:${editing}`}
+                aria-label="文本内容"
+                value={draft.replace(lineEndings, '\n')}
+                height="min(54vh, 520px)"
+                extensions={editorExtensions(file.path)}
+                editable={editing && !saving && !opening}
+                readOnly={!editing || saving || opening}
+                onChange={(_value, update) => {
+                  const newLine = file.content.match(/\r\n?|\n/)?.[0] ?? '\n'
+                  setDraft((current) => applyEditorChanges(current, update, newLine))
+                }}
+              />
+            </Box>
+          </>
+        ) : (
+          <Typography color="text.secondary">选择一个 UTF-8 文本文件查看或编辑，最大 1 MiB。</Typography>
+        )}
+      </Stack>
+    </Box>
+  )
+
+  if (inline) return body
+
   return (
     <Dialog open onClose={close} fullWidth maxWidth="lg" aria-labelledby="files-title">
       <DialogTitle id="files-title">文件浏览</DialogTitle>
-      <DialogContent dividers>
-        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(220px, 1fr) minmax(0, 3fr)' }, gap: 2 }}>
-          <Stack spacing={1} sx={{ overflow: 'auto', maxHeight: { xs: '28vh', md: '65vh' } }}>
-            <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center' }}>
-              <Typography variant="subtitle2">服务器目录</Typography>
-              <Button size="small" onClick={() => loadDirectory('/')}>刷新根目录</Button>
-            </Stack>
-            {treeError && <Alert severity="error">{treeError}</Alert>}
-            {!directories['/'] && !treeError && <CircularProgress size={20} aria-label="正在读取目录" />}
-            <SimpleTreeView
-              aria-label="服务器目录"
-              defaultExpandedItems={['/']}
-              selectedItems={file?.path ?? null}
-              onItemExpansionToggle={(_event, itemId, expanded) => {
-                if (expanded) loadDirectory(itemId)
-              }}
-              onItemSelectionToggle={(_event, itemId, selected) => {
-                if (!selected) return
-                const path = itemId.slice(0, itemId.lastIndexOf('/')) || '/'
-                const entry = directories[path]?.find((child) => child.path === itemId)
-                if (entry && !entry.directory) void openFile(entry.path)
-              }}
-            >
-              {renderEntry({ path: '/', name: '/', directory: true })}
-            </SimpleTreeView>
-          </Stack>
-
-          <Stack spacing={1.5} sx={{ minWidth: 0 }}>
-            {fileError && <Alert severity="error">{fileError}</Alert>}
-            {saved && <Alert severity="success">文件已保存</Alert>}
-            {opening && <CircularProgress size={20} aria-label="正在读取文件" />}
-            {file ? (
-              <>
-                <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
-                  <Typography variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>{file.path}</Typography>
-                  <Stack direction="row" spacing={1}>
-                    <Button disabled={opening || saving} onClick={() => void openFile(file.path)}>重新打开</Button>
-                    {editing ? (
-                      <>
-                        <Button disabled={saving || opening} onClick={() => {
-                          setDraft(file.content)
-                          setEditing(false)
-                          setFileError('')
-                        }}>取消</Button>
-                        <Button variant="contained" disabled={!dirty || saving || opening} onClick={() => void save()}>
-                          {saving ? '保存中…' : '保存'}
-                        </Button>
-                      </>
-                    ) : (
-                      <Button variant="outlined" disabled={opening} onClick={() => {
-                        setEditing(true)
-                        setSaved(false)
-                      }}>编辑</Button>
-                    )}
-                  </Stack>
-                </Stack>
-                <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 1, overflow: 'hidden' }}>
-                  <CodeMirror
-                    key={`${file.path}:${file.revision}:${editing}`}
-                    aria-label="文本内容"
-                    value={draft.replace(lineEndings, '\n')}
-                    height="min(54vh, 520px)"
-                    extensions={editorExtensions(file.path)}
-                    editable={editing && !saving && !opening}
-                    readOnly={!editing || saving || opening}
-                    onChange={(_value, update) => {
-                      const newLine = file.content.match(/\r\n?|\n/)?.[0] ?? '\n'
-                      setDraft((current) => applyEditorChanges(current, update, newLine))
-                    }}
-                  />
-                </Box>
-              </>
-            ) : (
-              <Typography color="text.secondary">选择一个 UTF-8 文本文件查看或编辑，最大 1 MiB。</Typography>
-            )}
-          </Stack>
-        </Box>
-      </DialogContent>
+      <DialogContent dividers>{body}</DialogContent>
       <DialogActions><Button onClick={close} disabled={saving}>关闭</Button></DialogActions>
     </Dialog>
   )
