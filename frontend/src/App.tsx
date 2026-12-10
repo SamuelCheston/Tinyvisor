@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import Cookies from 'js-cookie'
+import MigrationDialog, { type ImportReceipt } from './MigrationDialog'
 import {
   Alert,
   AppBar,
@@ -233,6 +234,12 @@ function App() {
   const [serviceStatus, setServiceStatus] = useState<ServiceStatus | null>(null)
   const [serviceDialogOpen, setServiceDialogOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
+  const [migrationOpen, setMigrationOpen] = useState(false)
+  const [migrationReceipt, setMigrationReceipt] = useState<ImportReceipt | null>(null)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [newDirectory, setNewDirectory] = useState(false)
+  const [workArchive, setWorkArchive] = useState<File | null>(null)
   const [scripts, setScripts] = useState<Script[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [form, setForm] = useState<ScriptForm>(emptyForm)
@@ -271,17 +278,13 @@ function App() {
 
   async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     const key = Cookies.get('minivisor_key')
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+    const headers = new Headers(init?.headers)
+    if (!headers.has('Content-Type') && !(init?.body instanceof FormData)) {
+      headers.set('Content-Type', 'application/json')
     }
-    if (key) {
-      headers['X-Minivisor-Key'] = key
-    }
+    if (key) headers.set('X-Minivisor-Key', key)
 
-    const response = await fetch(`${API_BASE}${path}`, {
-      headers,
-      ...init,
-    })
+    const response = await fetch(`${API_BASE}${path}`, { ...init, headers })
 
     const data = await response.json().catch(() => ({}))
     
@@ -432,6 +435,43 @@ function App() {
     setForm((current) => ({ ...current, [key]: value }))
   }
 
+  async function selectImported(id: string) {
+    await loadScripts()
+    setSelectedId(id)
+  }
+
+  async function downloadExport(format: 'json' | 'zip') {
+    if (!selectedScript) return
+    setExporting(true)
+    setError('')
+    try {
+      const url = `${API_BASE}/api/scripts/${selectedScript.id}/export?format=${format}`
+      const response = await fetch(url, {
+        headers: { 'X-Minivisor-Key': Cookies.get('minivisor_key') ?? '' },
+      })
+      if (response.status === 401) {
+        Cookies.remove('minivisor_key')
+        setPairingOpen(true)
+      }
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error ?? '导出失败')
+      }
+      const objectUrl = URL.createObjectURL(await response.blob())
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = `${selectedScript.name.replace(/[\\/]/g, '-')}.tinyvisor.${format}`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+      setExportOpen(false)
+    } catch (err) {
+      setError((err as Error).message)
+      setExportOpen(false)
+    } finally {
+      setExporting(false)
+    }
+  }
+
   async function handleSave() {
     setSaving(true)
     setError('')
@@ -442,6 +482,24 @@ function App() {
           method: 'PUT',
           body: JSON.stringify(form),
         })
+      } else if (newDirectory || workArchive) {
+        const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+        const manifest = {
+          version: 1, importId: id, instance: form,
+          directory: newDirectory ? 'createNew' : 'useExisting',
+          ...(workArchive ? { archive: { file: 'workdir.zip' } } : {}),
+        }
+        const body = new FormData()
+        body.append('manifest', new Blob([JSON.stringify(manifest)], { type: 'application/json' }), 'instance.json')
+        if (workArchive) body.append('archive', workArchive, 'workdir.zip')
+        const data = await fetchJson<ImportReceipt>('/api/imports', { method: 'POST', body })
+        setMigrationReceipt(data)
+        setMigrationOpen(true)
+        if (data.status === 'imported' && data.scriptId) {
+          setWorkArchive(null)
+          setNewDirectory(false)
+          await selectImported(data.scriptId)
+        }
       } else {
         const data = await fetchJson<{ script: Script }>('/api/scripts', {
           method: 'POST',
@@ -720,9 +778,10 @@ function App() {
                 sx={{ justifyContent: 'space-between', alignItems: 'center' }}
               >
                 <Typography variant="h6">脚本列表</Typography>
-                <Button variant="contained" size="small" onClick={handleCreateNew}>
-                  新建脚本
-                </Button>
+                <Stack direction="row" spacing={1}>
+                  <Button size="small" onClick={() => { setMigrationReceipt(null); setMigrationOpen(true) }}>导入实例</Button>
+                  <Button variant="contained" size="small" onClick={handleCreateNew}>新建脚本</Button>
+                </Stack>
               </Stack>
 
               {scripts.length > 0 && (
@@ -906,6 +965,23 @@ function App() {
                   placeholder="/home/lnb/project"
                 />
 
+                {!selectedScript && (
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ alignItems: 'start' }}>
+                    <FormControlLabel
+                      control={<Checkbox checked={newDirectory} onChange={(_, value) => setNewDirectory(value)} />}
+                      label="创建运行目录"
+                    />
+                    <Button component="label">
+                      {workArchive ? workArchive.name : '选择工作目录 ZIP'}
+                      <input type="file" hidden accept=".zip" onChange={(event) => {
+                        setWorkArchive(event.target.files?.[0] ?? null)
+                        event.target.value = ''
+                      }} />
+                    </Button>
+                    {workArchive && <Button onClick={() => setWorkArchive(null)}>移除 ZIP</Button>}
+                  </Stack>
+                )}
+
                 <TextField
                   label="脚本内容"
                   value={form.content}
@@ -945,6 +1021,7 @@ function App() {
                   <Button variant="contained" onClick={handleSave} disabled={saving}>
                     {saving ? '保存中...' : selectedScript ? '保存修改' : '创建脚本'}
                   </Button>
+                  {selectedScript && <Button onClick={() => setExportOpen(true)}>导出实例</Button>}
                   <Button
                     variant="outlined"
                     onClick={handleStart}
@@ -1066,6 +1143,26 @@ function App() {
           </Stack>
         </Stack>
       </Container>
+
+      {migrationOpen && <MigrationDialog
+        initial={migrationReceipt}
+        onClose={() => setMigrationOpen(false)}
+        onImported={(id) => { setWorkArchive(null); setNewDirectory(false); void selectImported(id) }}
+        fetchJson={fetchJson}
+      />}
+
+      <Dialog open={exportOpen} onClose={exporting ? undefined : () => setExportOpen(false)}>
+        <DialogTitle>导出实例</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1}>
+            <Button disabled={exporting} onClick={() => void downloadExport('json')}>仅导出静态文件</Button>
+            <Button disabled={exporting} onClick={() => void downloadExport('zip')}>导出静态文件和完整工作目录</Button>
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button disabled={exporting} onClick={() => setExportOpen(false)}>{exporting ? '正在准备导出…' : '取消'}</Button>
+        </DialogActions>
+      </Dialog>
 
       {filesOpen && (
         <Suspense fallback={<CircularProgress aria-label="正在加载文件浏览器" />}>
