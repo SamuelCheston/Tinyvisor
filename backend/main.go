@@ -59,6 +59,7 @@ type Config struct {
 }
 
 type Script struct {
+	ImportID      string        `json:"importId,omitempty"`
 	ID            string        `json:"id"`
 	Name          string        `json:"name"`
 	WorkDir       string        `json:"workDir"`
@@ -114,6 +115,7 @@ type ManagedScript struct {
 }
 
 type App struct {
+	mutations   sync.Mutex
 	config      Config
 	configPath  string
 	storePath   string
@@ -313,11 +315,15 @@ func (a *App) loadScripts() error {
 
 func (a *App) saveScripts() error {
 	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.saveScriptsLocked()
+}
+
+func (a *App) saveScriptsLocked() error {
 	scripts := make([]Script, 0, len(a.scripts))
 	for _, item := range a.scripts {
 		scripts = append(scripts, item.Config)
 	}
-	a.mu.RUnlock()
 
 	sort.Slice(scripts, func(i, j int) bool {
 		return scripts[i].CreatedAt.Before(scripts[j].CreatedAt)
@@ -328,7 +334,10 @@ func (a *App) saveScripts() error {
 		return err
 	}
 
-	return os.WriteFile(a.storePath, data, 0644)
+	return atomicMigrationFile(a.storePath, 0600, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	})
 }
 
 func (a *App) listScripts() []ScriptView {
@@ -402,6 +411,8 @@ func generateID() string {
 }
 
 func (a *App) createScript(payload ScriptPayload) (ScriptView, error) {
+	a.mutations.Lock()
+	defer a.mutations.Unlock()
 	validated, err := validatePayload(payload)
 	if err != nil {
 		return ScriptView{}, err
@@ -446,6 +457,8 @@ func (a *App) createScript(payload ScriptPayload) (ScriptView, error) {
 }
 
 func (a *App) updateScript(id string, payload ScriptPayload) (ScriptView, error) {
+	a.mutations.Lock()
+	defer a.mutations.Unlock()
 	validated, err := validatePayload(payload)
 	if err != nil {
 		return ScriptView{}, err
@@ -509,6 +522,8 @@ func (e *guardError) Error() string { return e.risk }
 // 若该目录仍被其他脚本引用，则保留目录并把 workDirKept 置为 true。
 // 命中高风险护栏时返回 *guardError，除非 force 为 true。
 func (a *App) deleteScript(id string, removeWorkDir bool, force bool) (workDirKept bool, err error) {
+	a.mutations.Lock()
+	defer a.mutations.Unlock()
 	if _, err := a.stopScriptAndWait(id, true); err != nil && err.Error() != "脚本当前未运行" {
 		return false, err
 	}
@@ -1211,7 +1226,15 @@ func main() {
 		})
 	})
 
+	migration, err := newMigrationService(app)
+	if err != nil {
+		panic(err)
+	}
+	if err := migration.recover(); err != nil {
+		panic(err)
+	}
 	api := r.Group("/api")
+	migration.registerRoutes(api)
 	app.registerFileRoutes(api)
 	{
 		api.GET("/config", func(c *gin.Context) {
@@ -1571,6 +1594,7 @@ func main() {
 	})
 
 	app.startAutoScripts()
+	go migration.watch()
 	address := fmt.Sprintf(":%d", config.Port)
 	if tui != nil {
 		tui.Log(fmt.Sprintf("%s listening on %s", config.Name, address))
